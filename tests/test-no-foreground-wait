@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Tests which commands `no-foreground-wait` rejects. The cases come from real sessions. Runs nothing from them."""
+import json
+import subprocess
+from pathlib import Path
+
+hook = Path(__file__).resolve().parent.parent / "bin/no-foreground-wait"
+LONG = {"timeout": 600000}
+rejected = [
+    ("waits for a background job's output", "until grep -q done /tmp/job.output; do sleep 3; done; tail /tmp/job.output", LONG),
+    ("counts with seq", "for i in $(seq 1 100); do grep -q status out && break; sleep 5; done; cat out", LONG),
+    ("counts with seq and one number", "for i in $(seq 50); do [ -s out ] && break; sleep 10; done", LONG),
+    ("counts with braces", "for i in {1..50}; do grep -q real out && break; sleep 5; done", LONG),
+    ("counts like C", "for ((i=0;i<60;i++)); do test -f out && break; sleep 5; done", LONG),
+    ("waits for a process", "while pgrep -f '[c]argo test' >/dev/null; do sleep 5; done", LONG),
+    ("over several lines", "cd /x\nwhile true; do\n  gh pr checks 5 && break\n  sleep 30\ndone\necho ok", LONG),
+    ("inside a quoted shell", "timeout 590 bash -c 'until [ -f out ]; do sleep 2; done'", LONG),
+    ("one loop inside another", "for i in 1 2; do until test -f out$i; do sleep 5; done; done", LONG),
+    ("a single long sleep", "sleep 460; date", {"timeout": 500000}),
+    ("minutes", "sleep 5m", LONG),
+    ("work first, then the wait", "git push -q && until curl -fs localhost/health; do sleep 1; done", {"timeout": 300000}),
+]
+allowed = [
+    ("in the background", "until grep -q done out; do sleep 3; done", {"run_in_background": True, **LONG}),
+    ("a subagent", "until grep -q done out; do sleep 3; done", LONG, {"agent_id": "a1"}),
+    ("the default limit is 2 minutes", "until curl -fs localhost:3000; do sleep 1; done", {}),
+    ("a server that starts soon", "for i in $(seq 1 30); do curl -fs localhost:3000 && break; sleep 1; done; pnpm test", LONG),
+    ("half seconds", "for i in {1..40}; do pgrep x || break; sleep .5; done; cargo test", LONG),
+    ("a limit of its own", "timeout 60 bash -c 'until [ -f out ]; do sleep 2; done'; cargo test", LONG),
+    ("a slow test suite", "cargo test --locked", LONG),
+    ("one short sleep", "git push; sleep 15; gh run list", LONG),
+    ("a loop with no sleep", "for f in a b c; do cargo test $f; done", LONG),
+    ("the loop goes to the background", "while true; do date; sleep 60; done & pnpm test; kill $!", LONG),
+    ("a group in the background", "(cd /x && exec sleep 580) >/dev/null 2>&1 & H=$!; python3 t.py; kill $H", LONG),
+    ("a sleep in the background", "sleep 600 & P=$!; ./check $P; kill $P", LONG),
+    ("text written to a file", "cat > w.sh <<'E'\nwhile true; do sleep 60; done\nE\nbash -n w.sh", LONG),
+    ("loop words as arguments", "for f in a b; do grep -q while $f; done; sleep 2; echo done", LONG),
+    ("text that is printed", "printf '#!/bin/bash\\nexec sleep 600\\n' > fake; ./run-tests", LONG),
+    ("a comment", "# while true; do sleep 60; done\ncargo test", LONG),
+    ("another tool", "sleep 600", LONG, {"tool_name": "Monitor"}),
+]
+bad = 0
+for expected, cases in ((2, rejected), (0, allowed)):
+    for name, command, options, *extra in cases:
+        event = {"tool_name": "Bash", "tool_input": {"command": command, **options}, **(extra[0] if extra else {})}
+        run = subprocess.run([hook], input=json.dumps(event), capture_output=True, text=True)
+        if run.returncode != expected or bool(run.stderr) != (expected == 2):
+            bad += 1
+            print(f"FAIL {name}: exit {run.returncode}, expected {expected} {run.stderr[-300:]}")
+run = subprocess.run([hook], input="not json", capture_output=True, text=True)
+if run.returncode:
+    bad += 1
+    print("FAIL input it can't read must not block")
+print(f"{len(rejected) + len(allowed) + 1 - bad} ok, {bad} failed")
+raise SystemExit(bad > 0)

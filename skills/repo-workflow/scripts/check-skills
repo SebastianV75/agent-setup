@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Checks the skills: references to files or skills that no longer exist, and incomplete headers. Only reads."""
+import argparse, os, re, sys
+from pathlib import Path
+
+HELP = """\
+Examples:
+  check-skills
+  check-skills --skills ~/Projects/shop-app/.claude/skills
+
+Without --skills it checks ~/.agents/skills and also the rules and guides next to that folder.
+Exits with 0 if everything exists, 1 if something is missing, 2 if called wrong.
+"""
+
+SYSTEMS = ("MACOS.md", "WINDOWS.md", "LINUX.md")
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, m):
+        print(f"error: {m}\n  example: check-skills --skills ~/.agents/skills", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def without_code(t):
+    """Removes code blocks, which carry example links, without shifting the line numbers."""
+    out, fence = [], None
+    for l in t.split("\n"):
+        m = re.match(r"\s*(`{3,}|~{3,})", l)
+        if fence:
+            if m and m.group(1).startswith(fence):
+                fence = None
+            out.append("")
+        elif m:
+            fence = m.group(1)
+            out.append("")
+        else:
+            out.append(l)
+    return "\n".join(out)
+
+
+def main():
+    p = Parser(prog="check-skills", description=__doc__, epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--skills", default="~/.agents/skills", metavar="FOLDER", help="folder with the skills")
+    a = p.parse_args()
+    root = Path(os.path.realpath(os.path.expanduser(a.skills)))
+    if not root.is_dir():
+        p.error(f"the folder {root} does not exist")
+    folders = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
+    if not any((d / "SKILL.md").is_file() for d in folders):
+        p.error(f"there is no skill in {root}")
+    names, problems = set(), []
+
+    def missing(file, line, what):
+        try:
+            file = file.relative_to(root)
+        except ValueError:
+            pass
+        problems.append(f"{file}:{line}: {what}")
+
+    for link in sorted(root.iterdir()):
+        if link.is_symlink() and not link.exists():
+            missing(link, 1, "broken link")
+    for d in folders:
+        f = d / "SKILL.md"
+        if not f.is_file():
+            missing(d, 1, "SKILL.md is missing")
+            continue
+        m = re.match(r"---\n(.*?)\n---", f.read_text(encoding="utf-8", errors="replace"), re.S)
+        head = m.group(1) if m else ""
+        name = re.search(r"(?m)^name:\s*[\"']?([\w:.-]+)", head)
+        if not name or not re.search(r"(?m)^description:\s*\S", head):
+            missing(f, 1, "the header needs name and description")
+        names.add(d.name)
+        if name:
+            names.add(name.group(1))
+
+    files = [f for d in folders for f in sorted(d.rglob("*.md"))]
+    if root.parent.name == "agents":
+        files += sorted(root.parent.glob("*.md"))
+    prefixes = {n.split("-")[0] for n in names if "-" in n}
+    for f in files:
+        skill = root / f.relative_to(root).parts[0] if f.is_relative_to(root) else f.parent
+        text = without_code(f.read_text(encoding="utf-8", errors="replace"))
+        for i, l in enumerate(text.split("\n"), 1):
+            seen = set()
+            for m in re.finditer(r"(?:~|\$HOME)/\.(?:agents|claude|codex)/skills/([\w.-]+)((?:/[\w.-]+)*)", l):
+                rest = m.group(2).rstrip(".")
+                n = m.group(1).rstrip(".")
+                # "skills/<name>" or "skills/verify-*" are templates, not names.
+                if l[m.end():m.end() + 1] in ("<", "*", "{", "$") or n in seen:
+                    continue
+                if n not in names and not (root / n).exists():
+                    seen.add(n)
+                    missing(f, i, f"the skill '{n}' does not exist")
+                elif rest and (root / n).is_dir() and not (root / (n + rest)).exists():
+                    missing(f, i, f"{n}{rest} does not exist")
+            # Markdown links to files of the same skill.
+            clean = re.sub(r"`[^`]*`", "", l)
+            for m in re.finditer(r"\]\(<?([^)>\s]+)>?(?:\s+\"[^\"]*\")?\)", clean):
+                r = m.group(1).split("#")[0].split("?")[0]
+                if not r or re.match(r"[a-z][a-z0-9+.-]*:|/|~", r, re.I) or re.search(r"[<>{}$*]|\.\.\.", r):
+                    continue
+                # Some skills install only the guide for this machine's system.
+                if Path(r).name in SYSTEMS and any((f.parent / s).exists() for s in SYSTEMS):
+                    continue
+                if not (f.parent / r).exists() and not (skill / r).exists():
+                    missing(f, i, f"{r} does not exist")
+            # Loose names: only the ones the text presents as a skill.
+            for m in re.finditer(r"(?i)(?:skill\s+`/?([a-z][a-z0-9]*(?:-[a-z0-9]+)*)`|`/?([a-z][a-z0-9]*(?:-[a-z0-9]+)*)`\s+skills?\b)", l):
+                n = m.group(1) or m.group(2)
+                if n not in names and n not in seen and ("-" in n or n in prefixes):
+                    seen.add(n)
+                    missing(f, i, f"names the skill '{n}', which is not here")
+
+    for x in problems:
+        print(f"fix: {x}")
+    print(f"skills: {len(folders)}\nfiles: {len(files)}\nproblems: {len(problems)}\nstatus: {'fix' if problems else 'ok'}")
+    return 1 if problems else 0
+
+
+sys.exit(main())

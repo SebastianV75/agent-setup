@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Gathers a repo's state: PRs, base branch checks, issues and unpushed work. Only reads."""
+import argparse, json, os, subprocess, sys
+
+HELP = """\
+Examples:
+  project-status --repo ~/Projects/shop-app
+  project-status --repo ~/Projects/review-app --json | jq '.attention'
+
+With --json, "attention" carries what is worth looking at first.
+Exits with 0 if it could read everything, even with pending items; 1 if something couldn't be read; 2 if called wrong.
+Only runs `git fetch` if you pass --fetch. Never changes files or branches.
+"""
+BAD = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+WAITING = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, m):
+        print(f"error: {m}\n  example: project-status --repo ~/Projects/shop-app", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def run(cmd, cwd):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise RuntimeError(f"not installed: {cmd[0]}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"took more than 60 s: {' '.join(cmd[:3])}")
+    if r.returncode:
+        raise RuntimeError((r.stderr.strip() or f"{' '.join(cmd[:3])} failed").splitlines()[0])
+    return r.stdout
+
+
+def sort_checks(checks):
+    bad, waiting = [], []
+    for c in checks or []:
+        name = c.get("name") or c.get("context") or "?"
+        state = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
+        if state in BAD:
+            bad.append(name)
+        elif state in WAITING:
+            waiting.append(name)
+    return bad, waiting
+
+
+def main():
+    p = Parser(prog="project-status", description=__doc__, epilog=HELP,
+               formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--repo", required=True, metavar="FOLDER", help="repo folder")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.add_argument("--fetch", action="store_true", help="fetch from GitHub before comparing branches")
+    a = p.parse_args()
+    repo = os.path.abspath(os.path.expanduser(a.repo))
+    if not os.path.isdir(repo):
+        p.error(f"the folder {repo} does not exist")
+    try:
+        repo = run(["git", "rev-parse", "--show-toplevel"], repo).strip()
+    except RuntimeError:
+        p.error(f"not a git repo: {repo}")
+
+    e = {"repo": repo, "prs": [], "base_branch": None, "issues": [], "unpushed": [], "worktrees_with_changes": [],
+         "attention": [], "could_not_read": []}
+
+    def attempt(what, f):
+        try:
+            f()
+        except (RuntimeError, ValueError, KeyError) as x:
+            e["could_not_read"].append({"what": what, "error": str(x)})
+
+    if a.fetch:
+        attempt("fetch", lambda: run(["git", "fetch", "--quiet", "--all"], repo))
+
+    def prs():
+        fields = "number,title,url,isDraft,baseRefName,headRefName,mergeable,reviewDecision,statusCheckRollup,updatedAt"
+        for x in json.loads(run(["gh", "pr", "list", "--limit", "100", "--json", fields], repo)):
+            bad, waiting = sort_checks(x["statusCheckRollup"])
+            e["prs"].append({"number": x["number"], "title": x["title"], "url": x["url"], "base": x["baseRefName"],
+                             "branch": x["headRefName"], "draft": x["isDraft"], "failing": bad, "waiting": waiting,
+                             "checks": len(x["statusCheckRollup"] or []),
+                             "conflict": x["mergeable"] == "CONFLICTING",
+                             "changes_requested": x["reviewDecision"] == "CHANGES_REQUESTED", "updated": x["updatedAt"]})
+
+    def base():
+        # Work is integrated in dev if it exists; if not, in GitHub's main branch.
+        try:
+            run(["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/dev"], repo)
+            branch = "dev"
+        except RuntimeError:
+            branch = json.loads(run(["gh", "repo", "view", "--json", "defaultBranchRef"], repo))["defaultBranchRef"]["name"]
+        runs = json.loads(run(["gh", "run", "list", "--branch", branch, "--limit", "30", "--json",
+                               "workflowName,status,conclusion,url,createdAt,headSha"], repo))
+        tip = run(["git", "rev-parse", f"refs/remotes/origin/{branch}"], repo).strip()
+        latest = {}
+        for r in runs:  # they come from newest to oldest
+            latest.setdefault(r["workflowName"], r)
+        e["base_branch"] = {"name": branch, "workflows": [
+            {"workflow": k, "result": r["conclusion"] or r["status"], "url": r["url"], "date": r["createdAt"],
+             "is_last_commit": r["headSha"] == tip}
+            for k, r in latest.items()]}
+
+    def issues():
+        for x in json.loads(run(["gh", "issue", "list", "--limit", "100", "--json", "number,title,labels,url,updatedAt"], repo)):
+            e["issues"].append({"number": x["number"], "title": x["title"], "url": x["url"],
+                                "labels": [l["name"] for l in x["labels"]], "updated": x["updatedAt"]})
+
+    def branches():
+        against = f"refs/remotes/origin/{e['base_branch']['name']}" if e["base_branch"] else "refs/remotes/origin/HEAD"
+        for line in run(["git", "for-each-ref", "refs/heads", "--format=%(refname:short)%09%(committerdate:short)"], repo).splitlines():
+            branch, date = line.split("\t")
+            # Leaves out the commits already on GitHub, and the ones that reached the base branch with another hash (rebase).
+            missing = set(run(["git", "rev-list", "--no-merges", f"refs/heads/{branch}", "--not", "--remotes"], repo).split())
+            if missing:
+                missing &= {l[2:] for l in run(["git", "cherry", against, f"refs/heads/{branch}"], repo).splitlines() if l[0] == "+"}
+            n = len(missing)
+            if n:
+                e["unpushed"].append({"branch": branch, "commits": n, "last": date})
+
+    def worktrees():
+        for block in run(["git", "worktree", "list", "--porcelain"], repo).strip().split("\n\n"):
+            data = dict((l.split(" ", 1) + [""])[:2] for l in block.splitlines())
+            path = data["worktree"]
+            if "bare" in data or not os.path.isdir(path):
+                continue
+            n = len(run(["git", "status", "--porcelain"], path).splitlines())
+            if n:
+                e["worktrees_with_changes"].append({"path": path, "branch": data.get("branch", "").replace("refs/heads/", "") or "(no branch)", "files": n})
+
+    for what, f in (("PRs", prs), ("base branch", base), ("issues", issues), ("branches", branches), ("worktrees", worktrees)):
+        attempt(what, f)
+
+    at = e["attention"]
+    for x in (e["base_branch"] or {}).get("workflows", []):
+        # A run of an old commit doesn't say how the branch is today.
+        if x["result"].upper() in BAD and x["is_last_commit"]:
+            at.append(f"{e['base_branch']['name']}: {x['workflow']} failed ({x['result']}) {x['url']}")
+    for x in e["prs"]:
+        if x["failing"]:
+            at.append(f"PR #{x['number']}: {', '.join(x['failing'])} failing")
+        if x["conflict"]:
+            at.append(f"PR #{x['number']}: has conflicts with {x['base']}")
+        if x["changes_requested"]:
+            at.append(f"PR #{x['number']}: changes requested")
+
+    if a.json:
+        print(json.dumps(e, ensure_ascii=False, indent=2))
+    else:
+        unread = {x["what"] for x in e["could_not_read"]}
+
+        def section(title, what, rows):
+            print(f"\n{title}: " + ("could not be read" if what in unread else str(len(rows))))
+            for f in rows:
+                print(f"  {f}")
+
+        print(f"repo: {repo}")
+        section("Look at first", None, at)
+        section("Open PRs", "PRs", [
+            f"#{x['number']} {x['title']} [{x['branch']} -> {x['base']}] "
+            + ("draft, " if x["draft"] else "")
+            + (f"{len(x['failing'])} failing" if x["failing"] else f"{len(x['waiting'])} waiting" if x["waiting"]
+               else "no failures" if x["checks"] else "no automatic checks")
+            for x in e["prs"]])
+        bb = e["base_branch"]
+        section(f"Last run on {bb['name']}" if bb else "Base branch", "base branch",
+                [f"{x['workflow']}: {x['result']} ({x['date'][:10]})"
+                 + ("" if x["is_last_commit"] else ", from an earlier commit") for x in bb["workflows"]] if bb else [])
+        section("Open issues", "issues", [f"#{x['number']} {x['title']}" for x in e["issues"]])
+        section("Branches with commits not on GitHub (an already merged squash also shows here)", "branches", [f"{x['branch']}: {x['commits']} (last {x['last']})" for x in e["unpushed"]])
+        section("Worktrees with uncommitted changes", "worktrees", [f"{x['path']} [{x['branch']}]: {x['files']}" for x in e["worktrees_with_changes"]])
+    for x in e["could_not_read"]:
+        print(f"error: could not read {x['what']}: {x['error']}\n  next: gh auth status", file=sys.stderr)
+    return 1 if e["could_not_read"] else 0
+
+
+sys.exit(main())

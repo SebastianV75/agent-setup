@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Appends a decision to the log of a long job. Never deletes or changes rows.
+set -euo pipefail
+
+usage() {
+  cat <<'U'
+log-decision - appends a row to a job's decision log
+
+Usage: log-decision --log <file.tsv> --what <text> --why <text> --evidence <path|commit|url> --result <text>
+
+Creates the file and its folder if they don't exist. Prints the path and the number of rows.
+Don't store secrets: the log is plain text.
+
+Example:
+  log-decision --log ~/.cache/agent-scratch/shop-app-greeting/decisions.tsv \
+    --what "changed the greeting function" --why "the error started there" \
+    --evidence "commit 3a9f1c2" --result "tests green"
+U
+}
+fail() { printf 'error: %s\n  example: log-decision --help\n' "$1" >&2; exit 2; }
+# A cell is a single line. With a leading quote, a spreadsheet doesn't take it for a formula.
+cell() {
+  local v
+  v=$(printf '%s' "$1" | tr '\t\r\n' '   ')
+  case "$v" in [=+@-]*) v="'$v" ;; esac
+  printf '%s' "$v"
+}
+
+log="" what="" why="" evidence="" result=""
+[[ $# -gt 0 ]] || { usage; exit 0; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --log | --what | --why | --evidence | --result)
+      [[ $# -ge 2 && -n "$2" ]] || fail "missing value for $1"
+      case "$1" in
+        --log) log=$2 ;;
+        --what) what=$2 ;;
+        --why) why=$2 ;;
+        --evidence) evidence=$2 ;;
+        --result) result=$2 ;;
+      esac
+      shift 2 ;;
+    *) fail "unknown option: $1" ;;
+  esac
+done
+[[ -n "$log" ]] || fail "missing --log"
+[[ -n "$what" ]] || fail "missing --what"
+[[ -n "$why" ]] || fail "missing --why"
+[[ -n "$evidence" ]] || fail "missing --evidence"
+[[ -n "$result" ]] || fail "missing --result"
+
+mkdir -p -- "$(dirname -- "$log")"
+[[ -s "$log" ]] || printf 'time\twhat\twhy\tevidence\tresult\n' >"$log"
+printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(cell "$what")" "$(cell "$why")" \
+  "$(cell "$evidence")" "$(cell "$result")" >>"$log"
+printf 'log: %s\nrows: %s\n' "$log" "$(($(wc -l <"$log") - 1))"

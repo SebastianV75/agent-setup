@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Checks a branch before opening the PR: secrets, attribution, base branch, title and uncommitted changes. Only reads."""
+import argparse, os, re, subprocess, sys
+
+HELP = """\
+Examples:
+  check-pr --title "fix: greet companies by their full name"
+  check-pr --repo ~/Projects/notes-app --base main --title "feat: add search" --body-file /path/pr.md
+
+Without --base it uses dev if it exists on origin; if not, origin's main branch.
+Compares with the local copy of origin: run `git fetch` first if it may be old.
+Never prints the secret, only the file and the line.
+An example line that isn't a secret is marked in the code with: not-a-secret
+Exits with 0 if clean, 1 if there is something to fix, 2 if called wrong.
+"""
+TYPES = "feat|fix|docs|chore|refactor|test|perf|build|ci|style|revert|release"
+SECRETS = [
+    ("private key", r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----"),
+    ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{50,}"),
+    ("Anthropic or OpenAI key", r"\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{32,}"),
+    ("AWS key", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    ("Google key", r"\bAIza[A-Za-z0-9_-]{35}"),
+    ("Stripe key", r"\b[sr]k_live_[A-Za-z0-9]{16,}|\bwhsec_[A-Za-z0-9+/=]{24,}"),
+    ("Slack token", r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}"),
+    ("Resend key", r"\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}"),
+    ("password in a URL", r"\b[a-z][a-z0-9+]*://[^\s:/@\"'`]+:(?!\$|<|%s|\{)[^\s:/@\"'`]{6,}@(?!localhost\b|127\.0\.0\.1\b|\[::1\])[^\s\"'`]+"),
+    ("hardcoded secret value", r"(?i)(?:secret|token|passw(?:or)?d|api_?key|private_?key)[A-Z0-9_]*[\"']?\s*[:=]\s*[\"']?(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9(.])"),
+]
+ATTRIBUTION = re.compile(
+    r"(?im)^\s*co-authored-by:.*(?:claude|anthropic|openai|codex|copilot|cursor|gemini|\bbot\b).*$"
+    r"|generated (?:with|by) \[?(?:claude|codex|copilot|cursor|chatgpt|gemini)|🤖|claude\.ai/code|noreply@anthropic\.com")
+SECRET_FILE = re.compile(r"(?:^|/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|credentials\.json|id_(?:rsa|ed25519|ecdsa)|[^/]+\.(?:pem|p12|pfx|key))$")
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, m):
+        print(f'error: {m}\n  example: check-pr --title "fix: keep the draft when offline"', file=sys.stderr)
+        raise SystemExit(2)
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=repo, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip() or f"git {args[0]} failed")
+    return r.stdout
+
+
+def exists(repo, ref):
+    return subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd=repo, capture_output=True).returncode == 0
+
+
+def main():
+    p = Parser(prog="check-pr", description=__doc__, epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--title", required=True, metavar="TEXT", help="title the PR will have")
+    p.add_argument("--body-file", metavar="FILE", help="PR description")
+    p.add_argument("--repo", default=".", metavar="FOLDER", help="repo folder (default: the current one)")
+    p.add_argument("--base", metavar="BRANCH", help="branch the PR goes to")
+    a = p.parse_args()
+    repo = os.path.abspath(os.path.expanduser(a.repo))
+    if not os.path.isdir(repo):
+        p.error(f"the folder {repo} does not exist")
+    try:
+        repo = git(repo, "rev-parse", "--show-toplevel").strip()
+    except RuntimeError:
+        p.error(f"not a git repo: {repo}")
+
+    has_dev = exists(repo, "refs/remotes/origin/dev")
+    base = (a.base or "").removeprefix("origin/")
+    if not base:
+        base = "dev" if has_dev else ""
+    if not base:
+        try:
+            base = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip().removeprefix("origin/")
+        except RuntimeError:
+            base = next((r for r in ("main", "master") if exists(repo, f"refs/remotes/origin/{r}")), "")
+    if not base or not exists(repo, f"refs/remotes/origin/{base}"):
+        p.error(f"cannot find origin/{base or '?'}; run git fetch or pass --base")
+    branch = git(repo, "branch", "--show-current").strip()
+    ref = f"refs/remotes/origin/{base}"
+    body = ""
+    if a.body_file:
+        try:
+            body = open(os.path.expanduser(a.body_file), encoding="utf-8").read()
+        except OSError as x:
+            p.error(f"could not read the description: {x}")
+
+    fixes, warnings = [], []
+    is_release = re.match(r"(?i)release\b", a.title) or branch.startswith("release/") or branch == "dev"
+    if not branch:
+        fixes.append("you are not on a branch: create one with git switch -c <type>/<name>")
+    elif branch == base or branch in ("main", "master"):
+        fixes.append(f"you are on {branch}: the PR must come from its own branch")
+    if has_dev and base in ("main", "master") and not is_release:
+        fixes.append(f"the base is {base}, but this repo integrates in dev: use --base dev")
+
+    if not re.match(rf"(?:{TYPES})(?:\([\w./-]+\))?!?: \S", a.title) and not re.match(r"Release \d", a.title):
+        fixes.append('title: use "type: what changes", for example "fix: keep the draft when offline"')
+    if len(a.title) > 100:
+        warnings.append(f"the title has {len(a.title)} characters; try fewer than 100")
+    if a.title.rstrip().endswith("."):
+        warnings.append("the title ends with a period")
+
+    commits = [c.split("\x1f") for c in git(repo, "log", "--format=%h%x1f%B%x1e", f"{ref}..HEAD").split("\x1e") if c.strip()]
+    if not commits:
+        fixes.append(f"there are no new commits on top of origin/{base}")
+    texts = [("title", a.title), ("description", body)] + [(f"commit {h.strip()}", m) for h, m in commits]
+    for where, text in texts:
+        if ATTRIBUTION.search(text):
+            fixes.append(f"{where}: has a line of attribution to an assistant")
+        for name, pattern in SECRETS:
+            if re.search(pattern, text):
+                fixes.append(f"{where}: seems to have a secret ({name})")
+
+    # Each commit separately: a secret added and later deleted is also published with the branch.
+    seen, file, line, commit, in_hunk = set(), "", 0, "", False
+    output = git(repo, "log", "-p", "-m", "--first-parent", "--unified=0", "--no-color", "--no-ext-diff", "--format=%x1e%h", f"{ref}..HEAD")
+    for l in output.split("\n"):
+        if l.startswith("\x1e"):
+            commit, in_hunk = l[1:].strip(), False
+        elif l.startswith("diff --git "):
+            in_hunk, file = False, ""
+        elif not in_hunk and l.startswith("+++ "):
+            file = l[4:].rstrip("\t").removeprefix("b/")
+            if SECRET_FILE.search(file) and file not in seen:
+                seen.add(file)
+                fixes.append(f"{file}: this kind of file usually holds secrets (commit {commit})")
+        elif l.startswith("@@"):
+            m = re.match(r"@@ -\S+ \+(\d+)", l)
+            line, in_hunk = int(m.group(1)) if m else 0, True
+        elif in_hunk and l.startswith("+"):
+            if "not-a-secret" not in l:
+                for name, pattern in SECRETS:
+                    if re.search(pattern, l[1:]) and (file, l) not in seen:
+                        seen.add((file, l))
+                        fixes.append(f"{file}:{line}: looks like a secret ({name}, commit {commit})")
+                        break
+            line += 1
+
+    dirty = git(repo, "status", "--porcelain").splitlines()
+    if dirty:
+        warnings.append(f"{len(dirty)} uncommitted files will not be in the PR")
+    behind = int(git(repo, "rev-list", "--count", f"HEAD..{ref}"))
+    if behind:
+        warnings.append(f"origin/{base} has {behind} commits this branch doesn't have")
+
+    print(f"branch: {branch or '(none)'} -> {base}\ncommits: {len(commits)}")
+    for x in fixes:
+        print(f"fix: {x}")
+    for x in warnings:
+        print(f"warning: {x}")
+    print(f"status: {'fix' if fixes else 'ok'}")
+    return 1 if fixes else 0
+
+
+try:
+    sys.exit(main())
+except RuntimeError as x:
+    print(f"error: {x}", file=sys.stderr)
+    sys.exit(2)

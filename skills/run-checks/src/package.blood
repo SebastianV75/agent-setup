@@ -1,0 +1,6 @@
+Package {
+    name: "run_checks"
+    version: "0.1.0"
+    entry: "run_checks.main"
+    toolchain: "0.0.22"
+}

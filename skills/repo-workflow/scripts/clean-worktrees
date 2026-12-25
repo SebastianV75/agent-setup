@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Checks a repo's worktrees and, with --delete, removes the ones no longer needed.
+Adapted from pstack's worktree-audit.sh (Lauren Tan, MIT license)."""
+import argparse, glob, json, os, re, subprocess, sys, time
+
+HELP = """\
+Groups:
+  safe      its PR was merged or its work is already in the base branch, and it has nothing unsaved
+  in-use    a process runs there, it is locked with git or you passed it with --in-use
+  recent    it was created or an agent worked there less than --hours ago
+  open-pr   its PR is still open
+  unsaved   it has changes, uncommitted files or an ignored file that isn't regenerated: ask first
+  unpushed  it has commits that aren't on GitHub: ask first
+  review    it is on GitHub, but with no merged PR: ask first
+
+Examples:
+  clean-worktrees --repo ~/Projects/shop-app --base origin/dev
+  clean-worktrees --repo ~/Projects/shop-app --base origin/dev --in-use ~/.t3/worktrees/shop-app/fix-x --delete
+
+Without --delete it only reads. With --delete it removes only the "safe" ones, without --force, and their local branch.
+It doesn't delete GitHub branches. T3 Code knows which threads are still open and this script doesn't: pass their folders with --in-use.
+Exits with 0 if it finished, 1 if something couldn't be read or deleted, 2 if called wrong.
+"""
+
+
+# What git ignores and gets generated again. Any other ignored file may be unique, like an .env.
+REGENERABLE = {"node_modules", ".next", ".astro", ".turbo", ".vite", ".cache", "dist", "build", "out", "target",
+               "coverage", "test-results", "playwright-report", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache",
+               "next-env.d.ts", "pdfjs", ".DS_Store"}
+
+
+def git(*a, cwd):
+    r = subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, timeout=120)
+    return r.returncode, r.stdout.strip("\n"), r.stderr.strip()
+
+
+def processes():
+    """Folders where something is running, on Linux or Mac. None if it couldn't be known."""
+    if os.path.isdir("/proc/self"):
+        dirs = set()
+        for p in glob.glob("/proc/[0-9]*/cwd"):
+            try:
+                dirs.add(os.path.realpath(os.readlink(p)))
+            except OSError:
+                pass
+        return dirs
+    try:
+        r = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    return {l[1:] for l in r.stdout.splitlines() if l.startswith("n")} or None
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def last_use(wt):
+    """The newest of when it was created and its last Claude conversation, with any account."""
+    slug = re.sub(r"[^A-Za-z0-9]", "-", wt)
+    times = [os.path.getmtime(f)
+             for f in glob.glob(os.path.expanduser(f"~/.claude*/projects/{glob.escape(slug)}/*.jsonl"))]
+    return max([os.path.getmtime(os.path.join(wt, ".git")), *times])
+
+
+def main():
+    p = argparse.ArgumentParser(prog="clean-worktrees", description=__doc__, epilog=HELP,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--repo", required=True, metavar="FOLDER", help="repo folder")
+    p.add_argument("--base", required=True, metavar="BRANCH", help="integration branch, like origin/dev")
+    p.add_argument("--in-use", nargs="*", default=[], metavar="FOLDER", help="worktrees of open threads")
+    p.add_argument("--hours", type=float, default=24, help="how long counts as recent (24)")
+    p.add_argument("--delete", action="store_true", help="removes the ones in the safe group")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    a = p.parse_args()
+    repo = os.path.realpath(os.path.expanduser(a.repo))
+    if not os.path.isdir(repo) or git("rev-parse", "--git-dir", cwd=repo)[0]:
+        p.error(f"not a git repo: {repo}")
+    if not a.base.startswith("origin/"):
+        p.error("--base must start with origin/, for example origin/dev")
+    in_use = {os.path.realpath(os.path.expanduser(r)) for r in a.in_use}
+
+    code, _, err = git("fetch", "--quiet", "origin", cwd=repo)
+    if code:
+        sys.exit(f"error: could not fetch from GitHub: {err}")
+    if git("rev-parse", "--verify", "--quiet", a.base, cwd=repo)[0]:
+        p.error(f"{a.base} does not exist")
+    r = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "1000", "--json",
+                        "number,state,headRefName,headRefOid"], cwd=repo, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"error: could not read the PRs: {r.stderr.strip()}")
+    prs = json.loads(r.stdout)
+    cwds = processes()
+    if cwds is None:
+        sys.exit("error: could not see which processes are running")
+
+    rows, failed = [], False
+    blocks = git("worktree", "list", "--porcelain", cwd=repo)[1].split("\n\n")
+    for b in blocks[1:]:  # the first one is the main checkout
+        d = dict((l.split(" ", 1) + [""])[:2] for l in b.splitlines() if l)
+        wt, head, branch = d["worktree"], d.get("HEAD", ""), d.get("branch", "").replace("refs/heads/", "", 1)
+        real = os.path.realpath(wt)
+        if not os.path.isdir(wt):
+            rows.append(dict(path=wt, branch=branch, group="review", detail="the folder no longer exists; `git worktree prune`"))
+            continue
+        code, dirty, _ = git("-c", "core.quotePath=false", "status", "--porcelain", "--ignored", cwd=wt)
+        dirty = [l for l in dirty.splitlines() if not (l.startswith("!!") and (
+            l.endswith(".tsbuildinfo") or l[3:].rstrip("/").split("/")[-1] in REGENERABLE))]
+        own = [x for x in prs if branch and x["headRefName"] == branch]
+        open_pr = next((x for x in own if x["state"] == "OPEN"), None)
+        # With squash the commit doesn't end up in the base: it is enough that the merged PR ends in this same commit.
+        merged = next((x for x in prs if x["state"] == "MERGED" and x["headRefOid"] == head), None)
+        in_base = git("merge-base", "--is-ancestor", head, a.base, cwd=repo)[0] == 0
+        on_github = bool(git("branch", "-r", "--contains", head, cwd=repo)[1])
+        hours = (time.time() - last_use(real)) / 3600
+        if code:
+            group, det = "review", "git status failed"
+            failed = True
+        elif real in in_use or "locked" in d or any(inside(c, real) for c in cwds):
+            group, det = "in-use", "open thread" if real in in_use else "locked" if "locked" in d else "a process is there"
+        elif dirty:
+            group, det = "unsaved", ", ".join(l[3:] for l in dirty[:4]) + f" ({len(dirty)})"
+        elif open_pr:
+            group, det = "open-pr", f"#{open_pr['number']}"
+        elif not (merged or in_base or on_github):
+            group, det = "unpushed", git("log", "-1", "--format=%s", head, cwd=repo)[1]
+        elif hours < a.hours:
+            group, det = "recent", f"{hours:.0f} h ago"
+        elif merged or in_base:
+            group, det = "safe", f"#{merged['number']} merged" if merged else f"already in {a.base}"
+        else:
+            closed = next((x for x in own if x["state"] == "CLOSED"), None)
+            group, det = "review", f"#{closed['number']} closed without merging" if closed else "no PR"
+        rows.append(dict(path=wt, branch=branch, group=group, detail=det))
+
+        if a.delete and group == "safe":
+            code, _, err = git("worktree", "remove", wt, cwd=repo)
+            if not code and branch and git("rev-parse", f"refs/heads/{branch}", cwd=repo)[1] == head:
+                code, _, err = git("branch", "-D", branch, cwd=repo)
+            rows[-1]["deleted"] = not code
+            if code:
+                rows[-1]["detail"] += f"; could not delete: {err}"
+                failed = True
+
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    else:
+        for f in sorted(rows, key=lambda f: f["group"]):
+            print("\t".join([f["group"] + (" DELETED" if f.get("deleted") else ""), f["detail"], f["branch"] or "(no branch)", f["path"]]))
+        print(f"{len(rows)} worktrees, {sum(f['group'] == 'safe' for f in rows)} safe, "
+              f"{sum(bool(f.get('deleted')) for f in rows)} deleted")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

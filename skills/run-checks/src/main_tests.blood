@@ -1,0 +1,103 @@
+namespace run_checks
+
+fn texts(data: str) -> str {
+    let out = ""
+    let l = read_output(std.bytes.of_str(data))
+    for x in l.lines { out.push("${x.n}:${x.text}\n") }
+    out
+}
+
+test "removes colors, progress bars and what goes well" {
+    assert texts("\u{1b}[31mFAIL\u{1b}[0m a.test.ts\n") == "1:FAIL a.test.ts\n"
+    assert texts("10%\r50%\rdone\n") == "1:done\n"
+    assert texts("10%\rerror: disk full\r100%\n") == "1:error: disk full\n1:100%\n"
+    assert texts("   Compiling a v1\ntest x ... ok\n ✓ handles the error\n[1/20] p.spec.ts › one\nend\n") == "5:end\n"
+    assert texts("a\n\n\n\nb") == "1:a\n2:\n5:b\n"
+}
+
+test "a failure is not mistaken for progress" {
+    assert texts("[3/9] error linking\n") == "1:[3/9] error linking\n"
+    assert texts("test x ... FAILED\n") == "1:test x ... FAILED\n"
+}
+
+test "removes the GitHub prefix and keeps the job" {
+    let data = "E2E 3\tstep\t\u{feff}2026-12-24T04:30:01.4237418Z one\nE2E 3\tstep\t2026-12-24T04:30:02.1Z  ✓ fine\nE2E 3\tstep\t  continues\nLint\tstep\t2026-12-24T04:30:02.1Z Error: wrong\na\tb\tc\n"
+    assert texts(data) == "1:== E2E 3\n1:one\n3:  continues\n4:== Lint\n4:Error: wrong\n5:a\tb\tc\n"
+}
+
+test "recognizes failures and not totals at zero" {
+    for s in ["error[E0308]: x", "TypeError: x", "  1:7   error    'q'", "2 failed", "10 errors", "Errors: 2", "thread panicked at", "✖ n", "bash: x: command not found", "0 errors, 3 failed", "fail 0.5", "FAIL a.ts", "lib/a.ts: error", "tests-failed"] {
+        assert is_failure(s)
+    }
+    for s in ["0 errors", "fail 0", "3 passed; 0 failed; 0 ignored", "Found 0 errors.", "Errors: 0", "done", "", "bash -e -o pipefail {0}", "digest-mismatch: error"] {
+        assert !is_failure(s)
+    }
+}
+
+test "if it fits, a failure comes out whole" {
+    let l = read_output(std.bytes.of_str("one\nerror: two\n  odd\n"))
+    assert failed_summary(l, 8000) == "one\nerror: two\n  odd\n"
+}
+
+test "if it does not fit, no failure disappears silently" {
+    let data = ""
+    for i in 0u64..4000 {
+        data.push("filler of run number $i\n")
+        if i % 100 == 50 { data.push("error: failure <$i>\n  in file$i.ts:$i\n\n") }
+    }
+    data.push("Tests 40 failed\n")
+    let r = failed_summary(read_output(std.bytes.of_str(data)), 8000)
+    for i in 0u64..4000 { if i % 100 == 50 { assert r.contains("<$i>") } }
+    assert r.contains("in file50.ts:50")
+    assert r.ends_with("Tests 40 failed\n")
+    assert r.len() < 11000
+}
+
+test "when not even the list fits, it says how many are missing" {
+    let data = ""
+    for i in 0u64..3000 { data.push("error: failure <$i>\n\n\n") }
+    let r = failed_summary(read_output(std.bytes.of_str(data)), 2000)
+    assert r.contains("\n... and ")
+    assert r.contains("<0>") && r.contains("<2999>")
+}
+
+test "repeated ones are counted and eslint keeps the file" {
+    let data = "/p/c.js\n"
+    for i in 0u64..20 { data.push("  $i:1  warning  thing\n") }
+    data.push("  99:1  error  bad one\n")
+    for i in 0u64..900 { data.push("nothing $i\n") }
+    data.push("  99:1  error  bad one\n")
+    for i in 0u64..900 { data.push("nothing $i\n") }
+    let r = failed_summary(read_output(std.bytes.of_str(data)), 3000)
+    assert r.contains("/p/c.js\n")
+    assert r.contains("[1 repeated failure lines")
+}
+
+test "if it passed, it warns about what mentions a failure" {
+    let data = "ERROR could not read the type\n"
+    for i in 0u64..50 { data.push("nothing $i\n") }
+    let r = passed_summary(read_output(std.bytes.of_str(data)))
+    assert r.starts_with("careful, it exited with 0 but 1 lines") && r.contains("1: ERROR could not")
+    assert r.ends_with("nothing 49\n")
+}
+
+test "handles bytes that are not text and huge lines" {
+    let l = read_output([0xFF, 0xC3, 10, 27, '[', 27])
+    assert l.total == 2
+    assert clip("ñññ", 3).starts_with("ñ [")
+}
+
+fn error_of(args: Vec<str>) -> str {
+    try { let _ = parse_request(args)?; "" } catch { BadUsage { text } => text.clone() }
+}
+
+test "reads the command without touching its options" {
+    let p = parse_request(["--max", "900", "pnpm", "test", "--max", "2", "-c"])?
+    assert p.max == 900
+    assert p.action is .Command { parts } && parts == ["pnpm", "test", "--max", "2", "-c"]
+    assert error_of([]) == "missing command"
+    assert error_of(["--"]) == "missing command"
+    assert error_of(["--other"]).contains("--other")
+    assert error_of(["--max", "x", "ls"]).contains("number")
+    assert error_of(["-c", "a", "b"]).contains("exactly one value")
+}

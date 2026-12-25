@@ -1,0 +1,127 @@
+/// Reads the .jsonl histories of Claude Code and Codex and extracts the text of each message.
+namespace search
+
+@derive(Copy)
+pub enum Role { User, Agent }
+
+pub struct Message { role: Role, date: str, text: str }
+
+/// What a line says about its session, if anything.
+pub struct Meta { folder: str = "", title: str = "" }
+
+fn append(mut text: str, part: str) {
+    if part.is_empty() { return }
+    if !text.is_empty() { text.push("\n") }
+    text.push(part)
+}
+
+/// A message's content is a text or a list of blocks.
+fn extract_text(c: std.json.Cursor, all: bool, mut text: str) fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => append(mut text, c.as_str()?),
+        .Array => {
+            let list = c
+            while list.next_elem()? is .Some(b) {
+                if (b.kind()? is .Object) == false { continue }
+                let kind = b.str_or("type", "")?
+                if kind == "text" || kind == "input_text" || kind == "output_text" {
+                    append(mut text, b.str_or("text", "")?)
+                } else if all && kind == "tool_use" {
+                    let input = b.opt_field("input")?
+                    append(mut text, "[tool ${b.str_or("name", "")?}]")
+                    if input is .Some(e) { append(mut text, std.text.from_utf8_slice(e.raw()?) ?? "") }
+                } else if all && kind == "tool_result" {
+                    if b.opt_field("content")? is .Some(r) { extract_text(r, all, mut text)? }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Removes what the program added to the message and the person did not write.
+pub fn without_notices(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("<system-reminder>", at) ?? text.len()
+        out.push(text[at..start])
+        if start == text.len() { break }
+        let end = text.find_from("</system-reminder>", start) ?? text.len()
+        at = std.num.min(end + 18, text.len())
+    }
+    out.trim().clone()
+}
+
+fn message(role: str, date: str, text: str) -> Option<Message> {
+    let clean = without_notices(text)
+    if clean.is_empty() { return .None }
+    if role == "assistant" { return .Some(Message { role: .Agent, date: date.clone(), text: clean }) }
+    if role != "user" { return .None }
+    if clean.starts_with("# AGENTS.md instructions") || clean.starts_with("<environment_context>") { return .None }
+    .Some(Message { role: .User, date: date.clone(), text: clean })
+}
+
+/// Extracts the message of a line and records the folder and the title in `meta`.
+pub fn parse_line(line: [u8], all: bool, mut meta: Meta) -> Option<Message> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let kind = root.str_or("type", "")?
+    let text = ""
+    if kind == "user" || kind == "assistant" {
+        if meta.folder.is_empty() { meta.folder = root.str_or("cwd", "")? }
+        if root.bool_or("isMeta", false)? { return .None }
+        let .Some(m) = root.opt_field("message")? else { return .None }
+        let .Some(c) = m.opt_field("content")? else { return .None }
+        extract_text(c, all, mut text)?
+        return message(kind, root.str_or("timestamp", "")?, text)
+    }
+    if kind == "custom-title" { meta.title = root.str_or("customTitle", "")? }
+    if kind == "ai-title" && meta.title.is_empty() { meta.title = root.str_or("aiTitle", "")? }
+    if kind != "session_meta" && kind != "response_item" { return .None }
+    let .Some(p) = root.opt_field("payload")? else { return .None }
+    if kind == "session_meta" {
+        meta.folder = p.str_or("cwd", "")?
+        return .None
+    }
+    let item = p.str_or("type", "")?
+    let date = root.str_or("timestamp", "")?
+    if item == "message" {
+        let .Some(c) = p.opt_field("content")? else { return .None }
+        extract_text(c, all, mut text)?
+        return message(p.str_or("role", "")?, date, text)
+    }
+    if all && item.ends_with("_call") {
+        return message("assistant", date, std.text.from_utf8_slice(p.raw()?) ?? "")
+    }
+    if all && item.ends_with("_call_output") {
+        if p.opt_field("output")? is .Some(o) { extract_text(o, all, mut text)? }
+        return message("user", date, text)
+    }
+    .None
+}
+
+const FREE: u64 = 262144
+
+/// Passes each line of the file to `f` with its number. Reads in parts, with a single buffer.
+pub fn each_line(path: str, f: (u64, [u8]) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(FREE)
+    let scanned: u64 = 0
+    let n: u64 = 0
+    while true {
+        if buf.len() + 65536 > FREE { buf.reserve(FREE) }
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        let start: u64 = 0
+        while true {
+            let end = std.bytes.find_byte(buf, std.num.max(start, scanned), buf.len(), '\n')
+            if end == buf.len() { break }
+            n += 1
+            f(n, buf.view_of()[start..end])
+            start = end + 1
+        }
+        buf.consume(start)
+        scanned = buf.len()
+    }
+    if buf.len() > 0 { f(n + 1, buf.view_of()) }
+}

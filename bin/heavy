@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""heavy - runs something heavy on this machine when it really fits, and slows it down if the machine gets tight
+
+Usage:
+  heavy <project>:<kind> [--remote '<command>'] -- <command> [args...]
+  heavy --status
+
+Examples:
+  heavy review-app:build -- cargo build -j8
+  heavy shop-app:e2e --remote 'shop-app-remote-e2e.sh <commit> e2e/quote.spec.ts' -- pnpm test:e2e e2e/quote.spec.ts
+
+There is no fixed number of jobs at once. It decides with the memory and processor of this moment and with
+what that <project>:<kind> used the last times, so always use the same name for the same thing.
+They enter one at a time: after each one it waits half a minute to see how much it loads, and if there is room the next one enters.
+A single test and the full suite must not share a name: the peak of one inflates the reserve of the other.
+If it doesn't fit here and it is `cargo build|test|check|clippy`, `pnpm exec vitest run`, or `pnpm test:unit|typecheck|lint`,
+it sends it by itself to Instabox and, if it doesn't fit there either, to laptop (plugged in), with your uncommitted changes.
+You see the same output and the same code, and `cargo build` leaves the program in your target folder. It doesn't send
+`--no-run` or commands with absolute paths.
+For everything else, --remote says what to run if it doesn't fit here. If no machine has room, it waits its turn. A small one
+may go before a big one, but after 3 minutes of waiting they go in order of arrival.
+A strange failure over there: repeat with HEAVY_LOCAL=1 in front to run it on this PC. HEAVY_ON=<machine> always sends it there.
+On this PC, `cargo` with a new CARGO_TARGET_DIR starts with the dependencies this project already compiled, taken from
+~/.cache/heavy-deps. Your own crate is always compiled. HEAVY_COLD=1 in front skips it, to measure a build from zero.
+While it runs, your desktop has priority and its memory cap goes up or down with what is left free.
+Exits with your command's code. Don't wrap it in `timeout`: the wait would count.
+"""
+import fcntl, hashlib, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+GB = 1024 ** 3
+
+DIR = Path.home() / ".local/state/heavy"
+RUNNING, QUEUE, HISTORY, DOWN, LOCK = (DIR / x for x in ("running.json", "queue.json", "history.json", "down.json", "lock"))
+REMOTE_DIR = "heavy-remote"
+TURN, PROJECT, READY, HOME_PREFIX = "turn", "project", "ready", "home-"  # inside each remote copy
+
+UNKNOWN = 2 * GB  # what is reserved for a kind that has never run
+SHOWS = 30  # seconds a new job takes to show in the processor reading, which averages 10
+MAX_WAIT = 180  # seconds: nobody goes ahead of whoever has waited longer than this
+PC = "desktop"  # only this machine sends work to others
+# In order of preference, decided by the owner: first this PC, then Instabox and last the laptop.
+REMOTES = (("build-box", f"/var/tmp/agent-scratch/{REMOTE_DIR}"), ("laptop", f"$HOME/.cache/agent-scratch/{REMOTE_DIR}"))
+DEPS = Path.home() / ".cache/heavy-deps"  # one folder per project with its compiled dependencies. Safe to delete
+DEPS_MAX = 15 * GB  # above this it starts over, so old versions don't pile up
+SSH = ["ssh", "-S", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+NO_MACHINE = 255  # it couldn't run there (connection, a missing program): says nothing about the command
+JUST_STARTED = "another job just started"  # solves itself in seconds: not worth sending the job to another machine
+# The notes app's speech engine is compiled for the exact processor. These options (the ones in its ci.sh) work on all of them.
+PORTABLE = "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF"
+os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+CG = Path(f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice")
+
+
+def pressure(resource):
+    return float(re.search(r"some avg10=([\d.]+)", Path(f"/proc/pressure/{resource}").read_text())[1])
+
+
+def machine():
+    mem = {k: int(v) * 1024 for k, v in re.findall(r"(\w+):\s+(\d+) kB", Path("/proc/meminfo").read_text())}
+    return mem["MemAvailable"], mem["MemTotal"], pressure("memory"), pressure("cpu")
+
+
+def used(unit):
+    """The job's own memory, without cached files. None if it already ended."""
+    try:
+        t = (CG / unit / "memory.stat").read_text()
+        return sum(int(re.search(rf"^{k} (\d+)", t, re.M)[1]) for k in ("anon", "shmem"))
+    except OSError:
+        return None
+
+
+def load(p):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(p, data):
+    tmp = p.with_suffix(f".{os.getpid()}")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(p)
+
+
+def running():
+    """Live jobs: {unit: {kind, estimate, since, used}}."""
+    live = {}
+    for u, d in load(RUNNING).items():
+        now = used(u)
+        if now is not None or time.time() - d["since"] < 5:
+            live[u] = {**d, "used": now or 0}
+    return live
+
+
+def estimate(kind):
+    """Reserves a bit more than the usual peak. With 3 or more runs, a single odd peak doesn't count."""
+    peaks = load(HISTORY).get(kind)
+    if not peaks:
+        return UNKNOWN
+    order = sorted(peaks)
+    if len(order) >= 3:
+        middle = order[len(order) // 2]
+        typical = [p for p in order if p <= middle * 2]
+        if typical:
+            order = typical
+    return int(order[-1] * 1.15)
+
+
+def reserved(d):
+    """What must be kept for a job that is already running, on top of what it already uses."""
+    missing = max(0, d["estimate"] - d["used"])
+    if time.time() - d["since"] > 90:  # it already showed how much it uses: keep only some room to grow
+        missing = min(missing, max(0.3 * GB, d["used"] / 2))
+    return missing
+
+
+def waiting():
+    """The queue: {pid: {kind, since}}, without the ones that already died."""
+    def alive(pid):
+        try:
+            return b"heavy" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return False
+    return {p: d for p, d in load(QUEUE).items() if alive(p)}
+
+
+def leave_queue():
+    """What already runs on another machine doesn't wait here. If it stayed listed, after 3 minutes it would hold up everyone who came later."""
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        queue = waiting()
+        queue.pop(str(os.getpid()), None)
+        save(QUEUE, queue)
+
+
+def why_not(kind, live, ahead=()):
+    """None if it fits now; if not, the reason."""
+    free, total, p_mem, p_cpu = machine()
+    margin = total * 0.12
+    left = free - margin - sum(reserved(d) for d in live.values())
+    asks = estimate(kind)
+    for d in ahead:
+        if time.time() - d["since"] > MAX_WAIT:
+            return f"{d['kind']} goes first, it arrived earlier"
+    if p_mem > 5:
+        return f"the machine is already waiting for memory ({p_mem:.0f} %)"
+    # If nothing else is running, room to start is enough: waiting won't free any more.
+    if left < asks and (live or free < min(asks, 0.25 * total)):
+        return f"it asks for {asks / GB:.1f} GB and {max(0, left) / GB:.1f} GB are left unreserved"
+    # A single build already goes over 40 %. All of this runs with lower priority than the desktop, so more is tolerated.
+    if live and p_cpu > 70:
+        return f"the processor is full ({p_cpu:.0f} % waiting)"
+    # Without this wait several builds entered in a row before the first one showed. It is not a cap: later another fits.
+    if any(time.time() - d["since"] < SHOWS for d in live.values()):
+        return JUST_STARTED
+    return None
+
+
+def split_env(cmd):
+    """Removes a leading `env -u X K=V`. (command, variables), or (None, {}) if it has another option."""
+    if cmd[0] != "env":
+        return cmd, {}
+    i, extra = 1, {}
+    while i < len(cmd):
+        if cmd[i] == "-u":
+            i += 2
+        elif re.match(r"[A-Za-z_]\w*=", cmd[i]):
+            k, v = cmd[i].split("=", 1)
+            extra[k] = v
+            i += 1
+        else:
+            break
+    return (None, {}) if i >= len(cmd) or cmd[i].startswith("-") else (cmd[i:], extra)
+
+
+def recipe(cmd):
+    """What to send to another machine: {cmd, env, build, target}. None if the command has to stay here."""
+    cmd, extra = split_env(cmd)
+    if not cmd or any(re.search(r"(^|=)[/~]", x) for x in cmd):
+        return None
+    own = {k: v for k, v in os.environ.items() if re.match(r"RUST|CARGO_PROFILE_|REVIEW_APP_|NOTES_APP_", k)}
+    env = {k: v for k, v in {**own, **extra}.items()
+           if not re.match(r"(HOME|PATH|XDG_\w+|CARGO_HOME|CARGO_TARGET_DIR|RUSTUP_\w+)$", k)}
+    if any("/" in v for v in env.values()):
+        return None
+    build = None
+    if cmd[0] == "cargo":
+        args = cmd[1:cmd.index("--")] if "--" in cmd else cmd[1:]
+        bad = ("--no-run", "--target", "--manifest-path", "--config", "--artifact-dir", "-Z", "-C")
+        if len(cmd) < 2 or cmd[1] not in ("build", "test", "check", "clippy") or any(x.startswith(bad) for x in args):
+            return None
+        if cmd[1] == "build":
+            build = "release" if {"--release", "-r"} & set(args) else "debug"
+            if any(x.startswith("--profile") for x in args):
+                return None
+    elif not (cmd[:4] == ["pnpm", "exec", "vitest", "run"] or (cmd[0] == "pnpm" and cmd[1:2] and cmd[1] in ("test:unit", "typecheck", "lint"))):
+        return None
+    return {"cmd": cmd, "env": env, "build": build, "target": extra.get("CARGO_TARGET_DIR")}
+
+
+def files_to_send(root):
+    """What git tracks, plus the new files it doesn't ignore, without what smells like a password."""
+    def git(*a):
+        return [f for f in subprocess.run(["git", "-C", root, "ls-files", "-z", *a], capture_output=True, text=True, check=True).stdout.split("\0") if f]
+    new = [f for f in git("-o", "--exclude-standard") if not re.search(r"(^|/)\.env|\.(pem|key|p12)$|credential|secret", f, re.I)]
+    return [f for f in dict.fromkeys(git("-c") + new) if os.path.lexists(os.path.join(root, f))]
+
+
+def send(kind, r, reason, only=None):
+    """Runs the command on another machine with room. None if none can right now."""
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if not root:
+        return None
+    key = f"{Path(root).name}-{hashlib.sha1(root.encode()).hexdigest()[:8]}"
+    turn = open(DIR / f"send-{key}", "w")  # two sends of the same copy would overwrite each other's files
+    try:
+        fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    for host, base in REMOTES:
+        if only and host != only or not only and time.time() < load(DOWN).get(host, 0):
+            continue
+        rc = send_to(host, base, key, root, kind, r, reason)
+        if rc is not None and rc != NO_MACHINE:
+            return rc
+        if rc == NO_MACHINE:
+            print(f"heavy: {host} didn't answer or couldn't run it; it is not a failure of your command", file=sys.stderr, flush=True)
+            save(DOWN, {**load(DOWN), host: time.time() + 600})
+    return None
+
+
+def send_to(host, base, key, root, kind, r, reason):
+    """The command's code, None if it doesn't fit there, NO_MACHINE if it couldn't run."""
+    program = f"{base}/heavy"
+    try:  # sends this very file: that way the same version always runs there
+        q = subprocess.run([*SSH, host, f'mkdir -p "{base}" && cat >"{base}/heavy.$$" && mv "{base}/heavy.$$" "{program}" && '
+                            f'echo "{base}" && python3 "{program}" --fits {kind} "{base}"'],
+                           input=Path(__file__).read_bytes(), capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return NO_MACHINE
+    said = q.stdout.decode().splitlines()
+    if q.returncode or len(said) != 2:
+        return NO_MACHINE
+    base, answer = said
+    if answer != "fits":
+        return None
+    copy = f"{base}/{key}"
+    files = files_to_send(root)
+    leave_queue()
+    print(f"heavy: {reason}; running it on {host}", file=sys.stderr, flush=True)
+    # Without -t: a changed file gets the time of the other machine, and cargo does recompile it.
+    if subprocess.run(["rsync", "-rlpcz", "--files-from=-", "--from0", "-e", shlex.join(SSH), "--rsync-path", f"mkdir -p {copy}/src && rsync",
+                       f"{root}/", f"{host}:{copy}/src/"], input="\0".join(files).encode(), stdout=subprocess.DEVNULL).returncode:
+        return NO_MACHINE
+    target = None
+    if r["build"]:
+        env = {**os.environ, **({"CARGO_TARGET_DIR": r["target"]} if r["target"] else {})}
+        m = subprocess.run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"], capture_output=True, text=True, env=env)
+        if m.returncode:
+            return None
+        target = json.loads(m.stdout)["target_directory"]
+    order = {**r, "kind": kind, "sub": os.path.relpath(os.getcwd(), root), "files": files}
+    p = subprocess.Popen([*SSH, host, "bash -lc " + shlex.quote(f"exec python3 -u {base}/heavy --receive {copy}")],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    swaps = [(f"{copy}/src".encode(), root.encode())] + ([(f"{copy}/target".encode(), target.encode())] if target else [])
+
+    def forward(source, dest):
+        for line in source:
+            for x, y in swaps:
+                line = line.replace(x, y)
+            dest.write(line)
+            dest.flush()
+    threads = [threading.Thread(target=forward, args=x) for x in ((p.stdout, sys.stdout.buffer), (p.stderr, sys.stderr.buffer))]
+    for t in threads:
+        t.start()
+    try:  # the input stays open: if this process dies, it closes over there and the job stops
+        p.stdin.write(json.dumps(order).encode() + b"\n")
+        p.stdin.flush()
+    except BrokenPipeError:
+        pass
+    try:
+        rc = p.wait()
+    except KeyboardInterrupt:
+        p.stdin.close()
+        p.terminate()
+        raise
+    for t in threads:
+        t.join()
+    if rc == 0 and target:
+        Path(target, r["build"]).mkdir(parents=True, exist_ok=True)
+        if subprocess.run(["rsync", "-dlpz", "--exclude=*/", "--exclude=.*", "--exclude=*.d", "--exclude=*.rlib", "--exclude=*.rmeta", "-e", shlex.join(SSH),
+                           f"{host}:{copy}/target/{r['build']}/", f"{target}/{r['build']}/"], stdout=subprocess.DEVNULL).returncode:
+            return NO_MACHINE
+    if rc not in (0, NO_MACHINE):
+        print(f"heavy: failed on {host} with code {rc}", file=sys.stderr, flush=True)
+    return rc
+
+
+def fits(kind, base):
+    """The PC asks this before sending something. Makes room by deleting old copies, only inside `base`."""
+    if any(p.read_text().strip() == "Discharging" for p in Path("/sys/class/power_supply").glob("BAT*/status")):
+        return "on battery"
+    copies = sorted((d for d in Path(base).iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime)
+    for d in copies:
+        full = shutil.disk_usage(base).free < 5 * GB
+        if not full and time.time() - d.stat().st_mtime < 2 * 86400:
+            break
+        with open(d / TURN, "w") as c:
+            try:
+                fcntl.flock(c, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+    if shutil.disk_usage(base).free < 5 * GB:
+        return "low disk space"
+    if pressure("cpu") > 70:
+        return "processor busy"
+    return why_not(kind, running(), list(waiting().values())) or "fits"
+
+
+def seed(copy, project):
+    """A new copy starts with the dependencies another one of the same project already compiled."""
+    (copy / PROJECT).write_text(project)
+    if (copy / "target").exists():
+        return
+    others = [d for d in copy.parent.iterdir() if (d / READY).exists() and (d / PROJECT).read_text() == project]
+    for other in sorted(others, key=lambda d: -d.stat().st_mtime):
+        with open(other / TURN, "w") as c:
+            try:  # nobody may be writing there while it is copied
+                fcntl.flock(c, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            new = copy / "target.new"
+            shutil.rmtree(new, ignore_errors=True)
+            size = int(subprocess.run(["du", "-sk", other / "target"], capture_output=True, text=True).stdout.split()[0]) * 1024
+            if shutil.disk_usage(copy).free - size < 5 * GB:
+                return
+            if subprocess.run(["cp", "-a", "--reflink=auto", other / "target", new]).returncode == 0:
+                new.rename(copy / "target")
+            return
+
+
+def cargo_job(cmd):
+    """(target folder, names of the project's own crates) if this is cargo with its own target folder. If not, None."""
+    cmd, extra = split_env(cmd)
+    target = extra.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_TARGET_DIR")
+    if not cmd or cmd[0] != "cargo" or cmd[1:2] not in (["build"], ["test"], ["check"], ["clippy"], ["run"]) or not target or os.environ.get("HEAVY_COLD"):
+        return None
+    if any(x.startswith(("--target-dir", "--manifest-path", "-C")) for x in cmd[1:]):
+        return None
+    m = subprocess.run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"], capture_output=True, text=True)
+    if m.returncode:
+        return None
+    return Path(target).absolute(), sorted(p["name"] for p in json.loads(m.stdout)["packages"])
+
+
+def profiles(target):
+    """The folders with compiled code: debug, release, ci..."""
+    return [d for d in target.iterdir() if (d / ".fingerprint").is_dir()] if target.is_dir() else []
+
+
+def units(profile, own, mine=False):
+    """What cargo compiled there, as <crate>-<hash>: the dependencies, or with `mine` the project's own crates."""
+    return {d.name for d in (profile / ".fingerprint").iterdir() if (d.name.rpartition("-")[0] in own) == mine}
+
+
+def clone(source, dest):
+    """Copies without using more disk (btrfs), keeping what `dest` already has. False if the disk can't do it."""
+    dest.mkdir(parents=True, exist_ok=True)
+    return subprocess.run(["cp", "-a", "--reflink=always", "--update=none", f"{source}/.", f"{dest}/"], capture_output=True).returncode == 0
+
+
+def deps_lock(own):
+    DEPS.mkdir(parents=True, exist_ok=True)
+    lock = open(DEPS / f"{own[0]}.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+def reuse(target, own):
+    """A new target folder starts with the project's dependencies already compiled."""
+    if profiles(target):
+        return
+    with deps_lock(own):
+        for saved in profiles(DEPS / own[0]):
+            new = target / f".heavy-{os.getpid()}"
+            if clone(saved, new) and not (target / saved.name).exists():
+                new.rename(target / saved.name)
+                print(f"heavy: {saved.name} starts with the dependencies of {own[0]} already compiled", file=sys.stderr, flush=True)
+            shutil.rmtree(new, ignore_errors=True)
+
+
+def keep(target, own):
+    """Saves the dependencies this job compiled and weren't saved yet, for the next new folder."""
+    with deps_lock(own):
+        for profile in profiles(target):
+            saved, new = DEPS / own[0] / profile.name, DEPS / own[0] / f".new-{profile.name}"
+            if units(profile, own) <= (units(saved, own) if (saved / ".fingerprint").is_dir() else set()):
+                continue
+            locks = [open(f) for f in profile.glob(".cargo*lock")]
+            try:  # nobody may be compiling there while it is copied
+                for f in locks:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(new, ignore_errors=True)
+                ok = (not saved.exists() or clone(saved, new)) and clone(profile, new)
+            except BlockingIOError:
+                continue
+            finally:
+                for f in locks:
+                    f.close()
+            if ok:
+                forget_own(new, own)
+                size = int(subprocess.run(["du", "-sk", new], capture_output=True, text=True).stdout.split()[0]) * 1024
+                shutil.rmtree(saved, ignore_errors=True)
+                if size < DEPS_MAX:
+                    new.rename(saved)
+            shutil.rmtree(new, ignore_errors=True)
+
+
+def attempt(step, job):
+    """Reusing dependencies only saves time: if it fails, the job goes on and compiles them."""
+    try:
+        step(*job)
+    except (OSError, ValueError, IndexError) as e:
+        print(f"heavy: couldn't {step.__name__} the compiled dependencies ({e})", file=sys.stderr, flush=True)
+    return True
+
+
+def forget_own(profile, own):
+    """Removes the project's own code. Cargo looks at dates, so it could take another branch's program for this one's."""
+    mine = units(profile, own, mine=True)
+    hashes = {u.rpartition("-")[2] for u in mine}
+    for u in mine:
+        shutil.rmtree(profile / ".fingerprint" / u)
+        shutil.rmtree(profile / "build" / u, ignore_errors=True)
+    shutil.rmtree(profile / "incremental", ignore_errors=True)
+    for f in (profile / "deps").iterdir():
+        h = re.search(r"-([0-9a-f]{16})\b", f.name)
+        if h and h[1] in hashes:
+            f.unlink()
+    for f in profile.iterdir():  # the finished programs
+        if f.is_file():
+            f.unlink()
+
+
+def receive(copy):
+    """On the other side: gets the order through the input and runs it in the copy. If the input closes, it stops it."""
+    source = os.fdopen(os.dup(0), "rb")
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    d = json.loads(source.readline())
+    copy = Path(copy)
+    turn = open(copy / TURN, "w")
+    os.utime(copy)
+
+    def watch():
+        while source.read(4096):
+            pass
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(10)
+        if CURRENT:
+            subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", CURRENT[0]], capture_output=True)
+    threading.Thread(target=watch, daemon=True).start()
+    fcntl.flock(turn, fcntl.LOCK_EX)
+
+    keep = set(d["files"])
+    for root, dirs, fs in os.walk(copy / "src"):
+        dirs[:] = [x for x in dirs if x not in ("node_modules", "target")]
+        for f in fs:
+            if os.path.relpath(os.path.join(root, f), copy / "src") not in keep:
+                os.unlink(os.path.join(root, f))
+    os.chdir(copy / "src" / d["sub"])
+    cmd = d["cmd"]
+    if not shutil.which(cmd[0]) or (cmd[:2] == ["cargo", "clippy"] and not shutil.which("cargo-clippy")):
+        return NO_MACHINE
+    home = Path.home()
+    if cmd[0] == "cargo":
+        os.environ.setdefault("CARGO_HOME", str(home / ".cargo"))
+        os.environ.setdefault("RUSTUP_HOME", str(home / ".rustup"))
+        os.environ.setdefault("TRANSCRIBE_CMAKE_ARGS", PORTABLE)
+        os.environ["PATH"] = f"{os.environ['CARGO_HOME']}/bin:{os.environ['PATH']}"
+        os.environ["CARGO_TARGET_DIR"] = str(copy / "target")
+        seed(copy, d["kind"].split(":")[0])
+        for old in copy.glob(f"{HOME_PREFIX}*"):  # from a run that was cut off
+            shutil.rmtree(old, ignore_errors=True)
+        clean = tempfile.mkdtemp(prefix=HOME_PREFIX, dir=copy)  # the tests must not see this machine's data
+        os.environ["HOME"] = clean
+        for k in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+            os.environ.pop(k, None)
+        cmd = ["bash", "-c", 'unset XDG_RUNTIME_DIR; "$@"; c=$?; rm -rf "$HOME"; exit $c', "bash", *cmd]
+    else:
+        cmd = ["bash", "-c", f'CI=1 pnpm install --frozen-lockfile --prefer-offline >&2 || exit {NO_MACHINE}; exec "$@"', "bash", *cmd]
+    os.environ.update(d["env"])
+    rc = take_turn(d["kind"], cmd)
+    if rc == 0 and d["cmd"][0] == "cargo":
+        (copy / READY).touch()
+    return rc
+
+
+def status():
+    free, total, p_mem, p_cpu = machine()
+    print(f"free memory {free / GB:.1f} of {total / GB:.1f} GB, waiting for memory {p_mem:.0f} %, for processor {p_cpu:.0f} %")
+    live = running()
+    for d in live.values():
+        print(f"  running {d['kind']}: uses {d['used'] / GB:.1f} GB of {d['estimate'] / GB:.1f} estimated, {int(time.time() - d['since'])} s")
+    if not live:
+        print("  nothing heavy running")
+    for d in sorted(waiting().values(), key=lambda d: d["since"]):
+        print(f"  waiting {d['kind']}: asks for {estimate(d['kind']) / GB:.1f} GB, {int(time.time() - d['since'])} s")
+    for t, p in sorted(load(HISTORY).items()):
+        print(f"  {t}: reserves {estimate(t) / GB:.1f} GB, peak {max(p) / GB:.1f} GB ({len(p)} runs)")
+
+
+CURRENT = []  # the unit this process runs
+
+
+def run(kind, cmd, lock):
+    unit = f"heavy-{os.getpid()}-{int(time.time())}.scope"
+    CURRENT.append(unit)
+    live = running()
+    live[unit] = {"kind": kind, "estimate": estimate(kind), "since": time.time()}
+    save(RUNNING, live)
+    fcntl.flock(lock, fcntl.LOCK_UN)
+
+    child = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", f"--unit={unit}",
+                              "-p", "CPUWeight=40", "-p", "IOWeight=40", "--", *cmd])
+
+    def stop(sig, _):
+        subprocess.run(["systemctl", "--user", "kill", f"--signal={signal.Signals(sig).name}", unit], capture_output=True)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, stop)
+    signal.signal(signal.SIGINT, signal.SIG_IGN if sys.stdin.isatty() else stop)
+
+    peak, last_cap, lap = 0, 0, 0
+    while True:
+        try:
+            rc = child.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        peak = max(peak, used(unit) or 0)
+        lap += 1
+        if lap % 3:
+            continue
+        # The cap follows the memory left: with room it doesn't get in the way; if it runs short, this job slows down and the machine doesn't.
+        free, total, _, _ = machine()
+        try:
+            current = int((CG / unit / "memory.current").read_text())
+        except OSError:
+            continue
+        cap = max(GB, int(current + (free - total * 0.08) / max(1, len(running()))))
+        if abs(cap - last_cap) > GB / 4:
+            subprocess.run(["systemctl", "--user", "set-property", "--runtime", unit, f"MemoryHigh={cap}"], capture_output=True)
+            last_cap = cap
+
+    # Only a run that ended well and lasted long enough to measure teaches something.
+    if rc == 0 and lap >= 3:
+        with open(LOCK, "w") as c:
+            fcntl.flock(c, fcntl.LOCK_EX)
+            h = load(HISTORY)
+            h[kind] = (h.get(kind, []) + [peak])[-5:]
+            save(HISTORY, h)
+    return rc if rc >= 0 else 128 - rc
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if a else 2
+    DIR.mkdir(parents=True, exist_ok=True)
+    if a == ["--status"]:
+        status()
+        return 0
+    if len(a) == 3 and a[0] == "--fits":
+        print(fits(a[1], a[2]))
+        return 0
+    if len(a) == 2 and a[0] == "--receive":
+        return receive(a[1])
+    cut = a.index("--") if "--" in a else 0
+    before, cmd = a[:cut], a[cut + 1:]
+    remote = before[2] if len(before) == 3 and before[1] == "--remote" else None
+    if not before or not cmd or not re.fullmatch(r"[a-z0-9-]+:[a-z0-9-]+", before[0]) or (len(before) != 1 and remote is None):
+        print(__doc__, file=sys.stderr)
+        return 2
+    return take_turn(before[0], cmd, remote)
+
+
+def take_turn(kind, cmd, remote=None):
+    warned, arrived, me, asked, copied = None, time.time(), str(os.getpid()), 0, False
+    sends = socket.gethostname() == PC and not os.environ.get("HEAVY_LOCAL") and not remote
+    r = recipe(cmd) if sends else None
+    job = cargo_job(cmd) if socket.gethostname() == PC else None
+    if r and os.environ.get("HEAVY_ON"):
+        rc = send(kind, r, "HEAVY_ON", os.environ["HEAVY_ON"])
+        if rc is not None:
+            return rc
+    while True:
+        lock = open(LOCK, "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        queue = waiting()
+        queue.pop(me, None)
+        reason = why_not(kind, running(), [d for d in queue.values() if d["since"] < arrived])
+        leaves = reason and remote and reason != JUST_STARTED
+        if reason and not leaves:
+            queue[me] = {"kind": kind, "since": arrived}
+        save(QUEUE, queue)
+        if reason is None:
+            if job and not copied:  # without the lock, so nobody waits for the copy. Then it asks for its turn again
+                lock.close()
+                copied = attempt(reuse, job)
+                continue
+            rc = run(kind, cmd, lock)
+            if job:
+                attempt(keep, job)
+            return rc
+        lock.close()
+        if leaves:
+            print(f"heavy: it doesn't fit here ({reason}); sending it out", file=sys.stderr, flush=True)
+            return subprocess.run(["bash", "-c", remote]).returncode
+        if r and reason != JUST_STARTED and time.time() - asked > 45:
+            rc = send(kind, r, f"it doesn't fit here ({reason})")
+            if rc is not None:
+                return rc
+            asked = time.time()
+            continue
+        if warned is None or time.time() - warned > 60:
+            print(f"heavy: {kind} waits: {reason}", file=sys.stderr, flush=True)
+            warned = time.time()
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

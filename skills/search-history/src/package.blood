@@ -1,0 +1,6 @@
+Package {
+    name: "search"
+    version: "0.1.0"
+    entry: "search.main"
+    toolchain: "0.0.22"
+}

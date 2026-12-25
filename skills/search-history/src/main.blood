@@ -1,0 +1,380 @@
+namespace search
+
+const HELP: str = """
+search-history - Searches past Claude Code (both accounts) and Codex conversations
+
+Usage:
+  search-history [options] WORD...          Messages that have all the words
+  search-history read ID:LINE [options]     The conversation around a result
+
+It ignores case and accents, and "cotiza" finds "cotización". To search for an exact
+phrase, put it in quotes. Results go from the most recent to the oldest.
+
+Options for searching:
+  --project TEXT     Only sessions whose folder contains TEXT
+  --since DATE       From that day, YYYY-MM-DD, in this machine's time
+  --until DATE       Until that day, included
+  --role user|agent  Only what the agent received or only what it answered
+  --all              Also searches commands and tool results
+  --max N            Sessions it shows (10)
+  --per-session N    Messages it shows from each one (3)
+  --include-current  Doesn't skip the session you search from
+  --json             One session per line, in JSON
+
+Options for reading:
+  --context N        Messages before and after (3)
+  --full             Doesn't cut long messages
+  --all              Also shows commands and results
+
+Examples:
+  search-history coolify dominio
+  search-history --project review-app --since 2026-12-20 "nota de voz"
+  search-history --role user --max 5 --json notes-app modelo
+  search-history read 4613e122:180 --context 5
+
+It only reads. It doesn't search OpenCode. What looks like a key comes out as [hidden].
+Exit: 0 found, 1 not found or could not read, 2 command written wrong.
+"""
+
+@derive(Copy)
+pub enum Filter { All, User, Agent }
+
+pub struct Options {
+    read: bool = false
+    words: Vec<str> = []
+    project: str = ""
+    since: str = ""
+    until: str = ""
+    role: Filter = Filter.All
+    all: bool = false
+    max: u64 = 10
+    per_session: u64 = 3
+    current: bool = false
+    json: bool = false
+    context: u64 = 3
+    full: bool = false
+    help: bool = false
+}
+
+@derive(std.Json)
+pub struct Hit { line: u64, date: str, role: str, text: str }
+
+@derive(std.Json)
+pub struct Session {
+    id: str
+    account: str
+    folder: str
+    title: str
+    subagent: bool
+    path: str
+    matches: u64
+    results: Vec<Hit>
+}
+
+pub struct Scan { session: Session, damaged: u64, unread: bool }
+
+fn number(v: str, option: str) -> u64 fails { BadUsage } {
+    std.num.parse_u64(v) catch { _ => fail BadUsage { text: "$option needs a number, not \"$v\"" } }
+}
+
+fn day(v: str, option: str) -> str fails { BadUsage } {
+    let _ = std.time.parse_date(v) catch { _ => fail BadUsage { text: "$option needs a date like 2026-12-20, not \"$v\"" } }
+    v.clone()
+}
+
+pub struct BadUsage { text: str }
+
+pub fn parse_options(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let i: u64 = 0
+    let only_words = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if only_words || !a.starts_with("-") {
+            if a == "read" && i == 1 && args.len() > 1 && args[1].contains(":") {
+                o.read = true
+            } else if !a.trim().is_empty() {
+                o.words.push(a)
+            }
+            continue
+        }
+        match a {
+            "--" => { only_words = true }
+            "--all" => { o.all = true }
+            "--json" => { o.json = true }
+            "--full" => { o.full = true }
+            "--include-current" => { o.current = true }
+            "--help" | "-h" => { o.help = true }
+            "--project" | "--since" | "--until" | "--role" | "--max" | "--per-session" | "--context" => {
+                if i == args.len() { fail BadUsage { text: "missing value for $a" } }
+                let v = args[i].clone()
+                i += 1
+                match a {
+                    "--project" => { o.project = fold(v) }
+                    "--since" => { o.since = day(v, a)? }
+                    "--until" => { o.until = day(v, a)? }
+                    "--max" => { o.max = number(v, a)? }
+                    "--per-session" => { o.per_session = number(v, a)? }
+                    "--context" => { o.context = number(v, a)? }
+                    _ => match v {
+                        "user" => { o.role = .User }
+                        "agent" => { o.role = .Agent }
+                        _ => fail BadUsage { text: "--role takes user or agent, not \"$v\"" },
+                    }
+                }
+            }
+            _ => fail BadUsage { text: "unknown option $a" },
+        }
+    }
+    o
+}
+
+fn local_time(date: str, offset: i64) -> str {
+    let t = std.time.parse_rfc3339(date) catch { _ => return date.clone() }
+    std.time.format_civil(std.time.at_offset(t, offset), "%Y-%m-%d %H:%M")
+}
+
+pub struct SessionFile { path: str, account: str }
+
+fn find_files(root: str, account: str, mut out: Vec<SessionFile>) -> u64 needs { std.sys.Fs } {
+    let unread: u64 = 0
+    let pending: Vec<str> = [root.clone()]
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? ""
+        let list = std.sys.Fs.list(dir) catch { e => {
+            // A machine may not have both accounts, or not have Codex. Anything else is reported.
+            if !(e.kind is .NotFound) { unread += 1 }
+            continue
+        } }
+        for e in list {
+            let path = std.path.join(dir, e.name)
+            match e.kind {
+                .Dir => pending.push(path),
+                .File => if e.name.ends_with(".jsonl") { out.push(SessionFile { path, account: account.clone() }) },
+                _ => {}
+            }
+        }
+    }
+    unread
+}
+
+fn files() -> (Vec<SessionFile>, u64) needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let out: Vec<SessionFile> = []
+    let unread = find_files("$home/.claude/projects", "claude", mut out)
+    unread += find_files("$home/.claude_personal/projects", "claude_personal", mut out)
+    unread += find_files("$home/.codex/sessions", "codex", mut out)
+    (move out, unread)
+}
+
+fn stem(path: str) -> str {
+    let parts = path.split("/")
+    let n = parts[parts.len() - 1].clone()
+    n[0..n.len() - 6].clone()
+}
+
+/// Claude: the start of the id. Subagent: its name. Codex: the end, because the start is the date.
+pub fn short_id(path: str) -> str {
+    let n = stem(path)
+    if n.starts_with("agent-") || n.len() < 13 { return n }
+    if n.starts_with("rollout-") { return n[n.len() - 12..].clone() }
+    n[0..8].clone()
+}
+
+fn search_in(a: SessionFile, o: Options, words: [str], offset: i64) -> Scan needs { std.sys.Fs } {
+    let meta = Meta {}
+    let damaged: u64 = 0
+    let folded = std.bytes.Bytes.new()
+    let res: Vec<Hit> = []
+    let outcome = try each_line(a.path) { n, line =>
+        match try parse_line(line, o.all, mut meta) {
+            .Err(_) => { damaged += 1 }
+            .Ok(.None) => {}
+            .Ok(.Some(m)) => {
+                let wanted = match o.role { .All => true, .User => m.role is .User, .Agent => m.role is .Agent }
+                if wanted {
+                    if find_words(m.text, words, mut folded) is .Some(at) {
+                        let date = local_time(m.date, offset)
+                        let d = date[0..std.num.min(10, date.len())].clone()
+                        if (o.since.is_empty() || d >= o.since) && (o.until.is_empty() || d <= o.until) {
+                            res.push(Hit {
+                                line: n,
+                                date,
+                                role: if m.role is .User { "user" } else { "agent" },
+                                text: hide_keys(excerpt(m.text, at, 90, 280)),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // T3 Code saves its summaries of each thread separately: they repeat the conversation.
+    let relevant = meta.title != "T3 Code (background compaction)" && (o.project.is_empty() || fold(meta.folder).contains(o.project))
+    if !relevant { res.clear() }
+    Scan {
+        session: Session {
+            id: short_id(a.path),
+            account: a.account.clone(),
+            folder: meta.folder.clone(),
+            title: meta.title.clone(),
+            subagent: a.path.contains("/subagents/"),
+            path: a.path.clone(),
+            matches: res.len(),
+            results: res,
+        },
+        damaged,
+        unread: outcome is .Err(_),
+    }
+}
+
+/// Sorts from most recent to oldest and removes the messages one session copied from another.
+pub fn sort_sessions(move sessions: Vec<Session>) -> Vec<Session> {
+    for s in mut sessions { s.results.sort_by { a, b =>
+        match b.date.cmp(a.date) {
+            .Equal => b.line.cmp(a.line),
+            x => x,
+        }
+    } }
+    sessions.sort_by { a, b =>
+        match b.results[0].date.cmp(a.results[0].date) {
+            .Equal => a.path.cmp(b.path),
+            x => x,
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for s in mut sessions {
+        let fresh: Vec<Hit> = []
+        for r in move std.mem.take(mut s.results) {
+            if seen.insert("${r.date}|${r.role}|${r.text}") { fresh.push(move r) }
+        }
+        s.matches = fresh.len()
+        s.results = fresh
+    }
+    sessions.retain { s => s.matches > 0 }
+    sessions
+}
+
+fn search(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let offset = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    let current = if o.current { "" } else { std.sys.Env.var("CLAUDE_CODE_SESSION_ID") ?? "" }
+    let (list, unread) = files()
+    if !current.is_empty() { list.retain { a => !a.path.contains(current) } }
+    let words: Vec<str> = []
+    for p in o.words { words.push(fold(p)) }
+    let scans = std.tasks.for_n_bounded(list.len(), 4) { i => search_in(list[i], o, words, offset) }
+    let sessions: Vec<Session> = []
+    let damaged: u64 = 0
+    for h in move scans {
+        damaged += h.damaged
+        if h.unread { unread += 1 }
+        if h.session.matches > 0 { sessions.push(h.session.clone()) }
+    }
+    let ordered = sort_sessions(move sessions)
+    let total: u64 = 0
+    for s in ordered { total += s.matches }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let out = ""
+    let shown: u64 = 0
+    for session in ordered {
+        if shown == o.max { break }
+        shown += 1
+        let s = session.clone()
+        s.results.truncate(o.per_session)
+        if o.json {
+            out.push(std.json.encode(s))
+            out.push("\n")
+            continue
+        }
+        let folder = if s.folder.starts_with(home) { "~${s.folder[home.len()..]}" } else { s.folder.clone() }
+        let title = if s.title.is_empty() { "(no title)" } else { hide_keys(excerpt(s.title, 0, 0, 90)) }
+        let sub = if s.subagent { ", subagent" } else { "" }
+        out.push("$title\n  $folder  [${s.account}$sub]  matches: ${s.matches}\n")
+        for r in s.results { out.push("  ${s.id}:${r.line}  ${r.date}  ${r.role}: ${r.text}\n") }
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    if damaged > 0 || unread > 0 {
+        std.sys.Stdio.eprintln("warning: $damaged damaged lines and $unread unread files or folders")
+    }
+    if ordered.is_empty() {
+        std.sys.Stdio.eprintln("no results in ${list.len()} sessions. Try fewer words, or --all to search commands and results too.")
+        return 1
+    }
+    if !o.json {
+        std.sys.Stdio.eprintln("$shown of ${ordered.len()} sessions, $total messages. To read one: search-history read ID:LINE")
+    }
+    0
+}
+
+fn read(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, BadUsage } {
+    let parts = o.words[0].split(":")
+    if parts.len() != 2 || parts[0].is_empty() || o.words.len() != 1 { fail BadUsage { text: "read needs an ID:LINE, like 4613e122:180" } }
+    let line = number(parts[1], "read")?
+    let (list, _) = files()
+    list.retain { a => stem(a.path).contains(parts[0]) }
+    if list.is_empty() {
+        std.sys.Stdio.eprintln("no session has the id ${parts[0]}")
+        return 1
+    }
+    if list.len() > 1 {
+        std.sys.Stdio.eprintln("${list.len()} sessions have the id ${parts[0]}. Write more letters:")
+        for a in list { std.sys.Stdio.eprintln("  ${stem(a.path)}") }
+        return 1
+    }
+    let offset = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    let meta = Meta {}
+    let before: Vec<str> = []
+    let after: u64 = 0
+    let found = false
+    let out = ""
+    each_line(list[0].path) { n, bytes =>
+        if after < o.context || !found {
+            if (parse_line(bytes, o.all || n == line, mut meta) ?? .None) is .Some(m) {
+                let who = if m.role is .User { "user" } else { "agent" }
+                let mark = if n == line { ">" } else { " " }
+                let text = if o.full || m.text.len() <= 2000 { m.text.clone() } else {
+                    "${m.text[0..m.text.floor_char_boundary(2000)]}\n[cut, use --full]"
+                }
+                let part = "$mark $n  ${local_time(m.date, offset)}  $who\n${hide_keys(text)}\n\n"
+                if n < line {
+                    before.push(part)
+                    if before.len() > o.context { let _ = before.remove(0) ?? "" }
+                } else if n == line {
+                    for a in before { out.push(a) }
+                    out.push(part)
+                    found = true
+                } else if found {
+                    out.push(part)
+                    after += 1
+                }
+            }
+        }
+    }?
+    if !found {
+        std.sys.Stdio.eprintln("line $line of ${parts[0]} is not a message")
+        return 1
+    }
+    std.sys.Stdio.write_out("${list[0].path}\n${meta.folder}\n\n$out")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    try {
+        let o = parse_options(args)?
+        if o.help {
+            std.sys.Stdio.write_out(HELP)?
+            return 0
+        }
+        if o.words.is_empty() { fail BadUsage { text: "missing what to search for" } }
+        if o.read { read(o)? } else { provide { std.tasks.PoolTasks } { search(o)? } }
+    } catch {
+        BadUsage { text } => {
+            std.sys.Stdio.eprintln("search-history: $text\n  search-history --project review-app \"nota de voz\"\n  search-history --help")
+            2
+        }
+        _ => ?
+    }
+}

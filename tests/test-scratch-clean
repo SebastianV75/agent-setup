@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Tests scratch-clean with fake folders. Does not touch ~/.cache/agent-scratch.
+set -euo pipefail
+
+prog=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../bin" && pwd -P)/scratch-clean
+t=$(mktemp -d)
+alive=
+trap '[[ -z "$alive" ]] || kill "$alive"; rm -r -- "$t"' EXIT
+export SCRATCH_ROOT="$t/root" GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@a GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@a
+mkdir -p "$t/root" "$t/outside"
+cd "$t"
+echo valuable > outside/data
+git init -q --bare remote.git
+git clone -q remote.git main 2>/dev/null
+(cd main && echo a > a && git add a && git commit -qm a && git push -q origin HEAD)
+
+r="$t/root"
+rust() { mkdir -p "$1/target/debug"; echo x > "$1/target/CACHEDIR.TAG"; head -c 300000 /dev/zero > "$1/target/debug/bin"; }
+git clone -q remote.git "$r/clean" && rust "$r/clean" && echo target > "$r/clean/.git/info/exclude"
+git clone -q remote.git "$r/dirty" && echo b > "$r/dirty/b"
+git clone -q remote.git "$r/ahead" && git -C "$r/ahead" commit -q --allow-empty -m b
+git clone -q remote.git "$r/other-branch" && (cd "$r/other-branch" && git switch -qc x && git commit -q --allow-empty -m x && git switch -q -)
+git clone -q remote.git "$r/stash" && (cd "$r/stash" && echo c > a && git stash -q)
+mkdir -p "$r/broken/inside" && echo 'gitdir: /does/not/exist' > "$r/broken/inside/.git"
+git -C main worktree add -q -b wt "$r/tree"
+mkdir "$r/links" && ln -s "$t/outside" "$r/links/node_modules" && ln -s "$t/outside" "$r/direct"
+mkdir "$r/live" && rust "$r/live" && (cd "$r/live" && exec sleep 60) & alive=$!
+mkdir -p "$r/my-target/target" && echo note > "$r/my-target/target/notes.md"
+touch "$r/heavy-build.lock"
+sleep 0.5
+
+fail() { printf 'FAILED: %s\n' "$1" >&2; exit 1; }
+kept() { [[ -e "$r/$1" ]] || fail "$1 was deleted"; }
+gone() { [[ ! -e "$r/$1" ]] || fail "$1 was not deleted"; }
+
+"$prog" clean --yes >/dev/null; for x in clean dirty live tree; do kept "$x"; done            # everything is recent
+"$prog" clean --days 0 > output; kept clean; grep -q 'would delete .*clean' output || fail "did not announce clean"
+"$prog" clean --builds --days 0 --yes >/dev/null
+gone clean/target; kept clean/a; kept live/target/debug/bin; kept my-target/target/notes.md
+"$prog" clean --days 0 --yes > output || fail "exited with an error"
+for x in clean tree links my-target; do gone "$x"; done
+for x in dirty/b ahead other-branch stash broken live direct heavy-build.lock; do kept "$x"; done
+[[ $(cat outside/data) == valuable ]] || fail "followed a link outside"
+[[ $(git -C main worktree list | wc -l) -eq 1 ]] || fail "the deleted worktree is still registered"
+grep -q 'kept .*dirty' output || fail "did not say why dirty is kept"
+"$prog" list --json | python3 -c 'import json,sys; e={f["name"]:f["state"] for f in json.load(sys.stdin)}; assert e["live"]=="in-use" and e["broken"]=="unsaved", e'
+for bad in "delete" "clean --days x" "clean --days -1" "list --yes" "clean --yes --dry-run"; do
+  code=0
+  # shellcheck disable=SC2086
+  "$prog" $bad >/dev/null 2>&1 || code=$?
+  [[ $code == 2 ]] || fail "exited with $code: $bad"
+done
+SCRATCH_ROOT="$t/nothing" "$prog" list >/dev/null
+echo 'ok: scratch-clean'

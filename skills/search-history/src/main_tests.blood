@@ -1,0 +1,88 @@
+namespace search
+
+fn has(text: str, wanted: str) -> bool {
+    let words: Vec<str> = []
+    for p in wanted.split("+") { words.push(fold(p)) }
+    let m = std.bytes.Bytes.new()
+    find_words(text, words, mut m) is .Some(_)
+}
+
+test "ignores accents and case, and needs all the words" {
+    assert has("La COTIZACIÓN del niño", "cotizacion+nino")
+    assert has("cotizacion", "COTIZACIÓN")
+    assert !has("La cotización", "cotizacion+factura")
+}
+
+test "the excerpt lands on the word even with accents before it" {
+    let m = std.bytes.Bytes.new()
+    let text = "ñáéíóú 日本 clave"
+    let at = find_words(text, ["clave"], mut m) ?? 0
+    assert text[at..] == "clave"
+    assert excerpt("uno\n\n  dos   tres", 0, 0, 100) == "uno dos tres"
+}
+
+test "hides keys and leaves the rest" {
+    assert hide_keys("usa ghp_xxxxxxxxxxxxxxxxxxxxxxxx ya") == "usa [hidden] ya"
+    assert hide_keys("sk-corta y normal") == "sk-corta y normal"
+}
+
+const CLAUDE: str = r#"{"type":"user","cwd":"/p/review-app","timestamp":"2026-12-20T10:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"hola <system-reminder>secreto</system-reminder>mundo"}]}}
+{"type":"user","isMeta":true,"timestamp":"2026-12-20T10:00:01.000Z","message":{"role":"user","content":"hola interno"}}
+{"type":"user","timestamp":"2026-12-20T10:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","content":"hola salida"}]}}
+{"type":"assistant","timestamp":"2026-12-20T10:00:03.000Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"echo hola"}}]}}
+{"type":"assistant","timestamp":"2026-12-20T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hola, listo"}]}}
+{"type":"custom-title","customTitle":"Saludo"}
+"#
+
+const CODEX: str = r#"{"type":"session_meta","timestamp":"2026-12-21T10:00:00.000Z","payload":{"cwd":"/p/shop-app"}}
+{"type":"response_item","timestamp":"2026-12-21T10:00:01.000Z","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"hola reglas"}]}}
+{"type":"response_item","timestamp":"2026-12-21T10:00:02.000Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hola codex"}]}}
+"#
+
+fn prepare() needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/h")
+    std.sys.Fs.make_dir_all("/h/.claude/projects/p")?
+    std.sys.Fs.make_dir_all("/h/.codex/sessions/2026")?
+    std.sys.write_text("/h/.claude/projects/p/abcdef12-0000-0000.jsonl", CLAUDE)?
+    std.sys.write_text("/h/.codex/sessions/2026/rollout-2026-12-21-aaaabbbbcccc.jsonl", CODEX)?
+}
+
+test "searches Claude and Codex without internal messages, most recent first" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        prepare()?
+        assert search(Options { words: ["hola"], json: true })? == 0
+        let rows = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert rows.len() == 2
+        let codex = std.json.decode<Session>(rows[0])?
+        let claude = std.json.decode<Session>(rows[1])?
+        assert codex.id == "aaaabbbbcccc" && codex.folder == "/p/shop-app" && codex.matches == 1
+        assert claude.id == "abcdef12" && claude.title == "Saludo" && claude.matches == 2
+        assert claude.results[0].line == 5
+    }
+}
+
+test "filters narrow, and --all includes the tools" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        prepare()?
+        assert search(Options { words: ["hola"], project: "review-app", until: "2026-12-20", all: true, json: true })? == 0
+        let s = std.json.decode<Session>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert s.matches == 4
+        assert search(Options { words: ["hola"], since: "2026-12-22" })? == 1
+        assert search(Options { words: ["secreto"] })? == 1
+    }
+}
+
+test "read shows what is around" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        prepare()?
+        assert read(Options { read: true, words: ["abcdef12:5"] })? == 0
+        let t = std.sys.Stdio.Capture.stdout_text()?
+        assert t.contains("hola mundo") && t.contains("> 5 ") && !t.contains("salida")
+    }
+}
+
+test "a misspelled option is explained" {
+    assert (try parse_options(["--proyect", "x"])) is .Err(_)
+    assert (try parse_options(["--since", "ayer", "x"])) is .Err(_)
+    assert parse_options(["--max", "3", "hola", "leer"])?.words.len() == 2
+}

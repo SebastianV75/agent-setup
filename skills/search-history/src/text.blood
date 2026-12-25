@@ -1,0 +1,110 @@
+/// Compare without case or accents, cut and hide keys.
+namespace search
+
+/// An accented Latin letter (0xC3 xx in UTF-8) without its accent, or 0 if it does not apply.
+fn unaccented(b: u8) -> u8 {
+    let x = if b >= 0x80 && b < 0xA0 { b + 0x20 } else { b }
+    match x {
+        0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 => 'a',
+        0xA7 => 'c',
+        0xA8 | 0xA9 | 0xAA | 0xAB => 'e',
+        0xAC | 0xAD | 0xAE | 0xAF => 'i',
+        0xB1 => 'n',
+        0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB6 => 'o',
+        0xB9 | 0xBA | 0xBB | 0xBC => 'u',
+        _ => 0,
+    }
+}
+
+pub fn fold_into(s: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.reserve(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == 0xC3 && i + 1 < s.len() && unaccented(s[i + 1]) != 0 {
+            out.push_byte(unaccented(s[i + 1]))
+            i += 2
+        } else {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+        }
+    }
+}
+
+pub fn fold(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    fold_into(s, mut out)
+    out.to_str() ?? ""
+}
+
+/// The position in the original of byte `n` of the folded text.
+fn original_position(s: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    for _ in 0..n {
+        i += if s[i] == 0xC3 && i + 1 < s.len() && unaccented(s[i + 1]) != 0 { 2 } else { 1 }
+    }
+    i
+}
+
+/// Where the first word appears, if all are present. `folded` is memory that gets reused.
+pub fn find_words(text: str, words: [str], mut folded: std.bytes.Bytes) -> Option<u64> {
+    fold_into(text, mut folded)
+    let first: Option<u64> = .None
+    for p in words {
+        let at = std.bytes.find(folded, 0, folded.len(), p)
+        if at == folded.len() { return .None }
+        if first is .None { first = .Some(at) }
+    }
+    let .Some(n) = first else { return .None }
+    .Some(original_position(text, n))
+}
+
+/// One line around `at`, with spaces and line breaks collapsed.
+pub fn excerpt(text: str, at: u64, before: u64, length: u64) -> str {
+    let start = text.floor_char_boundary(if at > before { at - before } else { 0 })
+    let end = text.floor_char_boundary(std.num.min(start + length, text.len()))
+    let out = if start > 0 { "…" } else { "" }
+    let space = false
+    for part in text[start..end].split_whitespace() {
+        if space { out.push(" ") }
+        out.push(part)
+        space = true
+    }
+    if end < text.len() { out.push("…") }
+    out
+}
+
+fn is_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+/// Replaces what looks like a key with [hidden]: its first letters are known and something long follows.
+pub fn hide_keys(text: str) -> str {
+    let prefixes = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "eyJ", "AIza", "glpat-", "npm_"]
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    let s = std.bytes.of_str(text)
+    while i < s.len() {
+        if !is_key_byte(s[i]) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < s.len() && is_key_byte(s[end]) { end += 1 }
+        if end - i >= 20 {
+            for p in prefixes {
+                if text[i..end].starts_with(p) {
+                    out.push(text[copied..i])
+                    out.push("[hidden]")
+                    copied = end
+                    break
+                }
+            }
+        }
+        i = end
+    }
+    out.push(text[copied..])
+    out
+}

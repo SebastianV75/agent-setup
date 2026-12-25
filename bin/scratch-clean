@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""scratch-clean - Says what takes up ~/.cache/agent-scratch and deletes what is no longer used
+
+Usage:
+  scratch-clean list [--json]                      Size, last activity and state of each folder
+  scratch-clean clean [--days N] [--yes]           Whole folders without activity in N days (7)
+  scratch-clean clean --builds [--days N] [--yes]  Only what gets generated again (target, node_modules,
+                                                   .next) in folders without activity in N days (1)
+
+Without --yes, clean only shows what it would delete. N takes decimals: 0.5 is 12 hours.
+
+States:
+  in-use   a process runs there
+  unsaved  a repo inside has uncommitted changes, unpushed commits, or could not be read
+  recent   something inside changed less than N days ago (7 in list)
+  old      none of the above. It may have notes or screenshots that aren't in git: look first
+
+clean never touches in-use or recent. unsaved only loses its builds, with --builds.
+T3 Code knows which threads are still open and this program doesn't.
+
+Examples:
+  scratch-clean list
+  scratch-clean clean --builds
+  scratch-clean clean --days 14 --yes
+
+Exits with 0 if it finished, 1 if something could not be read or deleted, 2 if called wrong.
+"""
+import argparse, glob, json, os, shutil, stat, subprocess, sys, time
+
+ROOT = os.path.realpath(os.environ.get("SCRATCH_ROOT") or os.path.expanduser("~/.cache/agent-scratch"))
+
+
+def processes():
+    """Folders and programs of what is running, on Linux or Mac. None if it could not be known."""
+    if os.path.isdir("/proc/self"):
+        paths = set()
+        for p in glob.glob("/proc/[0-9]*/cwd") + glob.glob("/proc/[0-9]*/exe"):
+            try:
+                paths.add(os.readlink(p).removesuffix(" (deleted)"))
+            except OSError:
+                pass
+        return paths
+    try:
+        r = subprocess.run(["lsof", "-a", "-d", "cwd,txt", "-Fn"], capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    return {l[1:] for l in r.stdout.splitlines() if l.startswith("n")} or None
+
+
+def in_use(folder, paths):
+    return any(r == folder or r.startswith(folder + os.sep) for r in paths)
+
+
+def is_regenerated(path, name):
+    if name == "node_modules":
+        return True
+    if name == ".next":
+        return os.path.exists(os.path.join(path, "BUILD_ID")) or os.path.isdir(os.path.join(path, "cache"))
+    # Cargo marks its folder this way, whatever its name.
+    return os.path.exists(os.path.join(path, "CACHEDIR.TAG")) and (
+        name == "target" or os.path.exists(os.path.join(path, ".rustc_info.json")))
+
+
+def scan(folder):
+    """Size, last activity, builds and repos inside. Does not follow links."""
+    d = dict(size=0, last=0.0, builds=[], repos=[], unreadable=0)
+    seen = set()
+
+    def enter(path, build):
+        try:
+            with os.scandir(path) as it:
+                entries = list(it)
+        except OSError:
+            d["unreadable"] += 1
+            return
+        for e in entries:
+            try:
+                s = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            is_dir = stat.S_ISDIR(s.st_mode)
+            if s.st_nlink > 1 and not is_dir:  # a file with two names counts once
+                if s.st_ino in seen:
+                    continue
+                seen.add(s.st_ino)
+            size = s.st_blocks * 512
+            d["size"] += size
+            d["last"] = max(d["last"], s.st_mtime, s.st_ctime)
+            if build:
+                build["size"] += size
+            elif e.name == ".git":
+                d["repos"].append(path)
+            if is_dir:
+                new = build
+                if not build and is_regenerated(e.path, e.name):
+                    new = dict(path=e.path, size=size)
+                    d["builds"].append(new)
+                enter(e.path, new)
+
+    enter(folder, None)
+    if not d["last"]:
+        d["last"] = os.stat(folder).st_ctime
+    return d
+
+
+def git(repo, *a):
+    # Without this, git status rewrites the index and the folder would look used today.
+    r = subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    return r.returncode, r.stdout.strip()
+
+
+def unsaved(repos):
+    """Why it cannot be deleted, or None."""
+    for repo in repos:
+        name = os.path.relpath(repo, ROOT)
+        code, dirty = git(repo, "status", "--porcelain")
+        if code:
+            return f"git could not read {name}"
+        if dirty:
+            return f"{len(dirty.splitlines())} uncommitted files in {name}"
+        # A worktree shares branches with its main repo: only its own counts there.
+        clone = os.path.isdir(os.path.join(repo, ".git"))
+        if git(repo, "rev-parse", "--verify", "-q", "HEAD")[0]:
+            continue  # no commits and no files
+        code, missing = git(repo, "log", "--format=%h", "HEAD", *(["--branches"] if clone else []), "--not", "--remotes")
+        if code:
+            return f"git could not read {name}"
+        if missing:
+            return f"{len(missing.splitlines())} unpushed commits in {name}"
+        if clone and git(repo, "stash", "list")[1]:
+            return f"stashed changes in {name}"
+    return None
+
+
+def check(folder, days, paths):
+    d = scan(folder)
+    idle = (time.time() - d["last"]) / 86400
+    reason = unsaved(d["repos"])
+    if in_use(folder, paths):
+        state, detail = "in-use", "a process runs there"
+    elif reason:
+        state, detail = "unsaved", reason
+    elif d["unreadable"]:
+        state, detail = "unsaved", f"could not read {d['unreadable']} folders inside"
+    elif idle < days:
+        state, detail = "recent", ""
+    else:
+        state, detail = "old", ""
+    return dict(name=os.path.basename(folder), path=folder, size=d["size"], days=round(idle, 2),
+                state=state, detail=detail, builds=d["builds"], repos=d["repos"])
+
+
+def human(b):
+    return f"{b / 1e9:.1f} GB" if b >= 1e8 else f"{b / 1e6:.1f} MB"
+
+
+def ago(days):
+    return f"{days:.0f} d" if days >= 2 else f"{days * 24:.0f} h"
+
+
+def delete(path):
+    """None if deleted, or the error. rmtree does not follow links."""
+    if os.path.commonpath([ROOT, os.path.realpath(path)]) != ROOT or os.path.realpath(path) == ROOT:
+        return "it is outside the temporary folder"
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        return str(e)
+
+
+def main_repo(worktree):
+    """The repo a worktree came from, to tell it the worktree is gone."""
+    code, common = git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return None if code or os.path.isdir(os.path.join(worktree, ".git")) else common
+
+
+def main():
+    p = argparse.ArgumentParser(prog="scratch-clean", usage="scratch-clean list | clean [options]", add_help=False)
+    p.add_argument("command", nargs="?", choices=["list", "clean", "help"], default="help")
+    p.add_argument("--days", type=float)
+    p.add_argument("--builds", action="store_true")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("-h", "--help", action="store_true")
+    a = p.parse_args()
+    if a.help or a.command == "help":
+        print(__doc__)
+        return 0
+    if a.command == "list" and (a.yes or a.builds or a.dry_run):
+        p.error("--yes, --builds and --dry-run belong to clean. Example: scratch-clean clean --builds")
+    if a.command == "clean" and a.json:
+        p.error("--json belongs to list. Example: scratch-clean list --json")
+    if a.yes and a.dry_run:
+        p.error("choose --yes or --dry-run")
+    days = a.days if a.days is not None else 1 if a.builds else 7
+    if not days >= 0:
+        p.error("--days needs a number of 0 or more. Example: scratch-clean clean --days 7")
+
+    if not os.path.isdir(ROOT):
+        print("[]" if a.json else f"{ROOT} does not exist")
+        return 0
+    paths = processes()
+    if paths is None:
+        sys.exit("error: could not see which processes are running, so nothing was checked")
+    folders = sorted(e.path for e in os.scandir(ROOT) if e.is_dir(follow_symlinks=False))
+    rows = sorted((check(c, days, paths) for c in folders), key=lambda f: -f["size"])
+
+    if a.command == "list":
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0
+        print(f"{'SIZE':>8}  {'BUILDS':>8}  {'IDLE':>6}  {'STATE':<7}  FOLDER")
+        for f in rows:
+            b = sum(x["size"] for x in f["builds"])
+            print(f"{human(f['size']):>8}  {human(b) if b else '-':>8}  {ago(f['days']):>6}  {f['state']:<7}  {f['name']}"
+                  + (f"  ({f['detail']})" if f["detail"] else ""))
+        print(f"{len(rows)} folders, {human(sum(f['size'] for f in rows))}. "
+              f"{human(sum(x['size'] for f in rows for x in f['builds']))} can be generated again. {ROOT}")
+        return 0
+
+    total, count, failed = 0, 0, False
+    for f in rows:
+        if a.builds:
+            eligible = f["state"] != "in-use" and f["days"] >= days
+            targets = f["builds"] if eligible else []
+        else:
+            targets = [f] if f["state"] == "old" else []
+        for o in targets:
+            error = None
+            if a.yes:
+                # Something may have started while the rest was being checked.
+                now = processes()
+                if now is None or in_use(f["path"], now):
+                    error = "it started being used"
+                else:
+                    parents = {main_repo(r) for r in f["repos"]} - {None} if o is f else set()
+                    error = delete(o["path"])
+                    for common in parents:
+                        if os.path.isdir(common):
+                            git(common, "worktree", "prune")
+            if error:
+                failed = True
+            else:
+                total += o["size"]
+                count += 1
+            print(f"{'could not delete' if error else 'deleted' if a.yes else 'would delete'}  {human(o['size']):>8}  "
+                  f"{os.path.relpath(o['path'], ROOT)}" + (f"  ({error})" if error else ""))
+    if not a.builds:
+        for f in rows:
+            if f["state"] == "unsaved" and f["days"] >= days:
+                print(f"kept  {human(f['size']):>8}  {f['name']}  ({f['detail']})")
+    print(f"{count} {'deleted' if a.yes else 'to delete'}, {human(total)}"
+          + ("" if a.yes or not count else ". To delete them, repeat with --yes"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,265 @@
+/// From a command's full output, what is needed to know what happened.
+/// Removes known noise and leaves everything else: an error in an odd format stays.
+namespace run_checks
+
+pub struct Line { n: u64, text: str, bad: bool }
+
+/// The output without noise, and how many lines the original had.
+pub struct Output { lines: Vec<Line>, total: u64, warnings: u64 }
+
+/// Removes terminal color and movement codes, and the other control characters.
+pub fn strip_control(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        i += 1
+        if b == 27 && i < s.len() {
+            if s[i] == '[' {
+                i += 1
+                while i < s.len() && !(s[i] >= 0x40 && s[i] <= 0x7E) { i += 1 }
+                i += 1
+            } else if s[i] == ']' {
+                while i < s.len() && s[i] != 7 && s[i] != 27 { i += 1 }
+                if i < s.len() && s[i] == 7 { i += 1 } else { i += 2 }
+            } else {
+                i += 1
+            }
+        } else if b == '\t' || (b >= 32 && b != 127) {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn contains_any(s: str, parts: [str]) -> bool {
+    for p in parts { if s.contains(p) { return true } }
+    false
+}
+
+fn starts_any(s: str, parts: [str]) -> bool {
+    for p in parts { if s.starts_with(p) { return true } }
+    false
+}
+
+/// Whether the word appears without a zero before ("0 errors") or after ("fail 0", "errors: 0").
+fn mentions(s: str, word: str) -> bool {
+    let start: u64 = 0
+    while true {
+        let at = s.find_from(word, start) catch { _ => return false }
+        start = at + word.len()
+        let zero_before = at >= 2 && s.byte(at - 1) == ' ' && s.byte(at - 2) == '0' && (at == 2 || !is_digit(s.byte(at - 3)))
+        let j = start
+        while j < s.len() && (s.byte(j) == 's' || s.byte(j) == ':' || s.byte(j) == ' ') { j += 1 }
+        let zero_after = j > start && j < s.len() && s.byte(j) == '0' && (j + 1 == s.len() || !(is_digit(s.byte(j + 1)) || s.byte(j + 1) == '.'))
+        // "pipefail" is a bash option; "TypeError" is an error.
+        let glued = word == "fail" && at > 0 && s.byte(at - 1) >= 'a' && s.byte(at - 1) <= 'z'
+        // "digest-mismatch: error" is GitHub configuration.
+        let value = start == s.len() && at >= 2 && s.byte(at - 2) == ':' && (s.find(": ") ?? 0) + 2 == at && !s[0..at].contains("/")
+        if !zero_before && !zero_after && !glued && !value { return true }
+    }
+    false
+}
+
+/// A line that mentions a failure.
+pub fn is_failure(text: str) -> bool {
+    let s = lowercase(text.trim())
+    for p in ["error", "fail", "panic", "fatal", "exception"] { if mentions(s, p) { return true } }
+    starts_any(s, ["✘", "✗", "×", "✖", "not ok", "traceback"])
+        || contains_any(s, ["cannot find", "not found", "no such file", "timed out", "permission denied", "segmentation fault", "killed", "undefined reference", "unresolved"])
+}
+
+fn is_progress(s: str) -> bool {
+    if !s.starts_with("[") { return false }
+    let i: u64 = 1
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    if i == 1 || i >= s.len() || s.byte(i) != '/' { return false }
+    let digits = i
+    i += 1
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    i > digits + 1 && i < s.len() && s.byte(i) == ']'
+}
+
+/// Lines that only say something is going well, and stack frames outside the project.
+pub fn is_noise(text: str) -> bool {
+    let s = text.trim()
+    if starts_any(s, ["✓", "✔", "√", "ok ", "PASS ", "--- PASS", "=== RUN", "note: run with `RUST_BACKTRACE"]) { return true }
+    if s.starts_with("test ") && (s.ends_with("... ok") || s.contains("... ignored")) { return true }
+    if s.starts_with("at ") && contains_any(s, ["node_modules/", "node:internal/", "(<anonymous>)"]) { return true }
+    if is_failure(s) { return false }
+    starts_any(s, ["Compiling ", "Checking ", "Downloading ", "Downloaded ", "Fresh ", "Progress: resolved"]) || is_progress(s)
+}
+
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let until = s.floor_char_boundary(max)
+    "${s[0..until]} [... ${s.len() - until} more bytes]"
+}
+
+/// `gh run view --log` puts "job<tab>step<tab>time" on each line. Returns where the job ends
+/// and where the text starts, or zeros if the line is not one of those.
+fn ci_prefix(s: [u8]) -> (u64, u64) {
+    let t1 = std.bytes.find(s, 0, s.len(), "\t")
+    if t1 == s.len() { return (0, 0) }
+    let t2 = std.bytes.find(s, t1 + 1, s.len(), "\t")
+    if t2 == s.len() { return (0, 0) }
+    let h = t2 + 1
+    if h + 3 <= s.len() && s[h] == 0xEF { h += 3 }
+    if h + 21 > s.len() || s[h] != '2' || s[h + 4] != '-' || s[h + 10] != 'T' { return (0, 0) }
+    let z = std.bytes.find(s, h, std.num.min(h + 32, s.len()), "Z")
+    if z >= h + 32 || z >= s.len() { return (0, 0) }
+    (t1, std.num.min(z + 2, s.len()))
+}
+
+pub fn read_output(data: [u8]) -> Output {
+    let r = Output { lines: [], total: 0, warnings: 0 }
+    let i: u64 = 0
+    let blank = true
+    let job = ""
+    while i < data.len() {
+        let end = std.bytes.find(data, i, data.len(), "\n")
+        r.total += 1
+        let (job_end, text_start) = ci_prefix(data[i..end])
+        // The inner lines of a long message carry the job and the step, but not the time.
+        if text_start == 0 && !job.is_empty() && end - i > job.len() && std.bytes.find(data, i, end, "$job\t") == i {
+            let t = std.bytes.find(data, i + job.len() + 1, end, "\t")
+            if t < end { text_start = t + 1 - i }
+        }
+        if job_end > 0 {
+            let current = strip_control(data[i..i + job_end])
+            if current != job {
+                r.lines.push(Line { n: r.total, text: "== $current", bad: false })
+                job = current
+            }
+        }
+        // A progress bar rewrites itself with \r: the last part counts, and before it whatever mentions a failure.
+        let parts: Vec<str> = []
+        let j = i + text_start
+        while j <= end {
+            let k = std.bytes.find(data, j, end, "\r")
+            let part = strip_control(data[j..k])
+            if !part.trim().is_empty() { parts.push(part) }
+            j = k + 1
+        }
+        if parts.is_empty() {
+            if !blank { r.lines.push(Line { n: r.total, text: "", bad: false }) }
+            blank = true
+        }
+        for p in 0..parts.len() {
+            let bad = is_failure(parts[p])
+            if (p + 1 < parts.len() && !bad) || is_noise(parts[p]) { continue }
+            if lowercase(parts[p]).contains("warning") { r.warnings += 1 }
+            r.lines.push(Line { n: r.total, text: parts[p].trim_end(), bad })
+            blank = false
+        }
+        i = end + 1
+    }
+    while !r.lines.is_empty() && r.lines[r.lines.len() - 1].text.is_empty() { let _ = r.lines.pop() ?? Line { n: 0, text: "", bad: false } }
+    r
+}
+
+const WIDTH: u64 = 400
+
+fn tail_start(l: Output, count: u64) -> u64 {
+    let i = l.lines.len()
+    let found: u64 = 0
+    while i > 0 && found < count {
+        i -= 1
+        if !l.lines[i].text.is_empty() { found += 1 }
+    }
+    i
+}
+
+/// Everything passed: the end, which has the totals, and whatever mentions an error anyway.
+pub fn passed_summary(l: Output) -> str {
+    let out = ""
+    let cut = tail_start(l, 6)
+    let failures: u64 = 0
+    for i in 0..cut {
+        if !l.lines[i].bad { continue }
+        failures += 1
+        if failures <= 5 { out.push("  ${l.lines[i].n}: ${clip(l.lines[i].text.trim(), 200)}\n") }
+    }
+    if failures > 0 { out = "careful, it exited with 0 but $failures lines mention a failure:\n$out" }
+    for i in cut..l.lines.len() {
+        if !l.lines[i].text.is_empty() { out.push("${clip(l.lines[i].text, WIDTH)}\n") }
+    }
+    out
+}
+
+/// Something failed. If it fits, everything goes without the noise. If not, each failure with its
+/// surroundings until `max` is full, and the ones that did not fit in a list with their line number.
+pub fn failed_summary(l: Output, max: u64) -> str {
+    let all = ""
+    for x in l.lines {
+        all.push("${clip(x.text, WIDTH)}\n")
+        if all.len() > max { break }
+    }
+    if all.len() <= max { return all }
+
+    let n = l.lines.len()
+    let tail = tail_start(l, 12)
+    let ending = ""
+    for i in tail..n { ending.push("${clip(l.lines[i].text, 200)}\n") }
+
+    let out = ""
+    let limit = max * 7 / 10
+    let seen: Set<str> = Set.new()
+    let pending: Vec<u64> = []
+    let repeated: u64 = 0
+    let until: u64 = 0 // what was already shown
+    for i in 0..tail {
+        let x = l.lines[i]
+        if i < until {
+            if x.bad { let _ = seen.insert(x.text.trim()) }
+            continue
+        }
+        if !x.bad { continue }
+        if !seen.insert(x.text.trim()) {
+            repeated += 1
+            continue
+        }
+        // Two lines before, and up to 14 after, or until the next failure separated by a blank.
+        let start = std.num.max(until, if i >= 2 { i - 2 } else { 0 })
+        let f = i + 1
+        while f < tail && f < i + 15 && !(l.lines[f].bad && l.lines[f - 1].text.is_empty() && f > i + 2) { f += 1 }
+        let block = "[line ${l.lines[start].n}]\n"
+        // eslint puts the file once and its errors indented below.
+        if x.text.starts_with(" ") {
+            let a = i
+            while a > 0 && (l.lines[a].text.starts_with(" ") || l.lines[a].text.is_empty()) { a -= 1 }
+            if a < start && !l.lines[a].text.starts_with(" ") { block.push("${clip(l.lines[a].text, 200)}\n") }
+        }
+        for k in start..f { block.push("${clip(l.lines[k].text, WIDTH)}\n") }
+        if out.len() + block.len() > limit {
+            pending.push(i)
+            continue
+        }
+        out.push(block)
+        until = f
+    }
+    if !pending.is_empty() {
+        out.push("\n[${pending.len()} more failure lines, without detail]\n")
+        let shown: u64 = 0
+        for i in pending {
+            let line = "${l.lines[i].n}: ${clip(l.lines[i].text.trim(), 160)}\n"
+            if out.len() + line.len() > max { break }
+            out.push(line)
+            shown += 1
+        }
+        if shown < pending.len() { out.push("... and ${pending.len() - shown} more\n") }
+    }
+    if repeated > 0 { out.push("[$repeated repeated failure lines, same as one above]\n") }
+    "$out\n[end]\n$ending"
+}

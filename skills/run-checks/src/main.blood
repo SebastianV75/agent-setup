@@ -1,0 +1,152 @@
+namespace run_checks
+
+const HELP: str = """
+run-checks - Runs tests, builds or lint and returns only what matters, without losing the rest
+
+Usage:
+  run-checks [--max N] COMMAND [ARGS...]
+  run-checks [--max N] -c 'COMMAND && OTHER | OTHER'
+  run-checks [--max N] --read FILE     Summarizes an output already saved. With - it reads the input
+
+If it passed, it shows the end with the totals. If it failed, it shows the failures with what surrounds them.
+The full output stays in ~/.cache/run-checks for three days. Its path is always on the first line.
+
+Options, before the command:
+  --max N   Bytes it shows at most when it fails (8000)
+
+Examples:
+  run-checks pnpm test
+  run-checks cargo test --locked
+  run-checks -c 'pnpm lint && pnpm typecheck'
+  gh run view 123 --log-failed | run-checks --read -
+
+Exits with the command's code. Don't add `| tail` or `| grep`: they hide that code.
+"""
+
+pub enum Action { Help, Command { parts: Vec<str> }, Read { file: str } }
+
+pub struct Request { action: Action, max: u64 }
+
+pub struct BadUsage { text: str }
+
+pub fn parse_request(args: Vec<str>) -> Request fails { BadUsage } {
+    let max: u64 = 8000
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-h" | "--help" => return Request { action: .Help, max },
+            "--max" => {
+                if i == args.len() { fail BadUsage { text: "missing value for --max" } }
+                max = std.num.parse_u64(args[i]) catch { _ => fail BadUsage { text: "--max needs a number, not \"${args[i]}\"" } }
+                if max < 500 { fail BadUsage { text: "--max must be 500 or more" } }
+                i += 1
+            }
+            "-c" | "--read" => {
+                if i + 1 != args.len() { fail BadUsage { text: "$a needs exactly one value after it" } }
+                let v = args[i].clone()
+                if a == "--read" { return Request { action: .Read { file: v }, max } }
+                return Request { action: .Command { parts: ["bash", "-o", "pipefail", "-c", v] }, max }
+            }
+            _ => {
+                if a.starts_with("-") && a != "--" { fail BadUsage { text: "unknown option $a" } }
+                if a != "--" { i -= 1 }
+                if i == args.len() { break }
+                return Request { action: .Command { parts: args.slice(i, args.len()) }, max }
+            }
+        }
+    }
+    fail BadUsage { text: "missing command" }
+}
+
+fn duration(ms: u64) -> str {
+    if ms < 60000 { "${ms / 1000}.${ms % 1000 / 100} s" } else { "${ms / 60000} min ${ms % 60000 / 1000} s" }
+}
+
+/// Only the program: the arguments may carry a key and must not end up in the file name.
+fn base_name(program: str) -> str {
+    let parts = program.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn helper(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    let _ = std.sys.Process.run(c)?
+}
+
+fn execute(parts: Vec<str>, max: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dir = "$home/.cache/run-checks"
+    // An output may carry private data: the folder belongs to this user only.
+    try {
+        helper("mkdir", ["-p", "-m", "700", dir.clone()])?
+        helper("find", [dir.clone(), "-name", "*.log", "-mtime", "+3", "-delete"])?
+    } catch {
+        std.sys.Nonzero { output } => std.sys.Stdio.eprintln("run-checks: ${output.stderr.trim()}"),
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("run-checks: could not prepare $dir ($path: $kind)"),
+    }
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let stamp = std.time.format_civil(std.time.at_offset(now, offset), "%Y%m%d-%H%M%S")
+    let file = "$dir/$stamp-${std.sys.Clock.now() % 1000000}-${base_name(parts[0])}.log"
+    std.sys.Stdio.write_out("full output: $file\n")?
+
+    let c = std.sys.command(parts[0])
+    c.args = parts.slice(1, parts.len())
+    c.stdout = .File { path: file.clone() }
+    c.stderr = .File { path: file.clone() }
+    let result = try { std.sys.Process.run(c)? } catch {
+        std.sys.Nonzero { output } => output.clone(),
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("run-checks: could not start $path ($kind)")
+            return 127
+        }
+    }
+    let code: u8 = match result.status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+    let data = std.sys.Fs.read(file)?
+    let l = read_output(data)
+    let how = if code == 0 { "passed" } else { "FAILED with code $code" }
+    let warnings = if l.warnings > 0 { ", ${l.warnings} lines with a warning" } else { "" }
+    let body = if code == 0 { passed_summary(l) } else { failed_summary(l, max) }
+    std.sys.Stdio.write_out("$how in ${duration(result.elapsed_ms)}, ${l.total} lines$warnings\n\n$body")?
+    code
+}
+
+fn read(file: str, max: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = if file == "-" {
+        let b = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut b)? > 0 {}
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        std.sys.Fs.read(file)?
+    }
+    let l = read_output(data)
+    std.sys.Stdio.write_out("${l.total} lines\n\n${failed_summary(l, max)}")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    try {
+        let p = parse_request(std.os.args())?
+        match p.action {
+            .Help => { std.sys.Stdio.write_out(HELP)?; 0 }
+            .Command { parts } => execute(parts, p.max)?,
+            .Read { file } => read(file, p.max)?,
+        }
+    } catch {
+        BadUsage { text } => {
+            std.sys.Stdio.eprintln("run-checks: $text\n  run-checks pnpm test\n  run-checks -c 'pnpm lint && pnpm typecheck'\n  run-checks --help")
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("run-checks: $path: $kind")
+            1
+        }
+    }
+}
